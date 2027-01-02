@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 69 | **Documented:** 69 | **Parity:** 100.0%
+> **Categories:** 70 | **Documented:** 69 | **Parity:** 98.6%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,10 +8,10 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 69 |
+| Feature Categories | 70 |
 | **Documented Categories** | **69** |
-| **Undocumented Categories** | **0** |
-| **Parity** | **100.0%** |
+| **Undocumented Categories** | **1** |
+| **Parity** | **98.6%** |
 
 ## Documented Categories
 
@@ -62,7 +62,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Planning | 10 | 1 | 193 |
 | ✅ Plugins | 11 | 1 | 113 |
 | ✅ Process | 2 | 1 | 285 |
-| ✅ Prompts | 4 | 1 | 80 |
+| ✅ Prompts | 6 | 1 | 80 |
 | ✅ Providers | 7 | 1 | 271 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 157 |
@@ -86,6 +86,12 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Vision | 3 | 1 | 180 |
 | ✅ Web | 5 | 2 | 182 |
 | ✅ Workflows | 6 | 1 | 105 |
+
+## Undocumented Categories (Need Documentation)
+
+| Category | Features |
+|----------|----------|
+| ❌ Caching | 1 |
 
 ## Documentation Without Features
 
