@@ -6,10 +6,12 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::{Arc, RwLock};
 
 use crate::config::MemoryConfig;
 use crate::error::{Error, Result};
 use crate::llm::{Message, Role};
+use crate::sync;
 
 const DEFAULT_MAX_MESSAGES: usize = 100;
 
@@ -133,14 +135,14 @@ impl ConversationHistory {
 #[async_trait]
 pub trait MemoryAdapter: Send + Sync {
     /// Store a message in short-term memory
-    async fn store_short_term(&mut self, message: Message) -> Result<()>;
+    async fn store_short_term(&self, message: Message) -> Result<()>;
 
     /// Store all messages of one turn: the user message, tool calls, tool
     /// results and the answer.
     ///
     /// The default stores them one by one, so an error can leave part of the
     /// turn behind. Persistent adapters should override it with a transaction.
-    async fn store_turn(&mut self, messages: Vec<Message>) -> Result<()> {
+    async fn store_turn(&self, messages: Vec<Message>) -> Result<()> {
         for message in messages {
             self.store_short_term(message).await?;
         }
@@ -154,11 +156,11 @@ pub trait MemoryAdapter: Send + Sync {
     async fn get_short_term(&self) -> Result<Vec<Message>>;
 
     /// Clear short-term memory
-    async fn clear_short_term(&mut self) -> Result<()>;
+    async fn clear_short_term(&self) -> Result<()>;
 
     /// Store in long-term memory (optional)
     async fn store_long_term(
-        &mut self,
+        &self,
         _text: &str,
         _metadata: Option<serde_json::Value>,
     ) -> Result<()> {
@@ -168,6 +170,43 @@ pub trait MemoryAdapter: Send + Sync {
     /// Search long-term memory (optional)
     async fn search_long_term(&self, _query: &str, _limit: usize) -> Result<Vec<String>> {
         Err(no_long_term())
+    }
+}
+
+/// A shared memory adapter is a memory adapter, so one `Arc<dyn MemoryAdapter>`
+/// can be shared across agents or passed to [`Memory::new`].
+#[async_trait]
+impl<T: MemoryAdapter + ?Sized> MemoryAdapter for Arc<T> {
+    async fn store_short_term(&self, message: Message) -> Result<()> {
+        (**self).store_short_term(message).await
+    }
+
+    async fn store_turn(&self, messages: Vec<Message>) -> Result<()> {
+        (**self).store_turn(messages).await
+    }
+
+    async fn search_short_term(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
+        (**self).search_short_term(query, limit).await
+    }
+
+    async fn get_short_term(&self) -> Result<Vec<Message>> {
+        (**self).get_short_term().await
+    }
+
+    async fn clear_short_term(&self) -> Result<()> {
+        (**self).clear_short_term().await
+    }
+
+    async fn store_long_term(
+        &self,
+        text: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
+        (**self).store_long_term(text, metadata).await
+    }
+
+    async fn search_long_term(&self, query: &str, limit: usize) -> Result<Vec<String>> {
+        (**self).search_long_term(query, limit).await
     }
 }
 
@@ -182,14 +221,14 @@ fn no_long_term() -> Error {
 ///
 /// Keeps the conversation in this process. It has no long-term memory.
 pub struct InMemoryAdapter {
-    history: ConversationHistory,
+    history: RwLock<ConversationHistory>,
 }
 
 impl InMemoryAdapter {
     /// Create a new in-memory adapter
     pub fn new(max_messages: usize) -> Self {
         Self {
-            history: ConversationHistory::new(max_messages),
+            history: RwLock::new(ConversationHistory::new(max_messages)),
         }
     }
 }
@@ -202,21 +241,21 @@ impl Default for InMemoryAdapter {
 
 #[async_trait]
 impl MemoryAdapter for InMemoryAdapter {
-    async fn store_short_term(&mut self, message: Message) -> Result<()> {
-        self.history.add(message);
+    async fn store_short_term(&self, message: Message) -> Result<()> {
+        sync::write(&self.history).add(message);
         Ok(())
     }
 
-    async fn store_turn(&mut self, messages: Vec<Message>) -> Result<()> {
-        self.history.add_turn(messages);
+    async fn store_turn(&self, messages: Vec<Message>) -> Result<()> {
+        sync::write(&self.history).add_turn(messages);
         Ok(())
     }
 
     async fn search_short_term(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
         // Simple substring search
         let query_lower = query.to_lowercase();
-        let results: Vec<_> = self
-            .history
+        let history = sync::read(&self.history);
+        let results: Vec<_> = history
             .messages
             .iter()
             .filter(|m| m.content.to_lowercase().contains(&query_lower))
@@ -227,11 +266,11 @@ impl MemoryAdapter for InMemoryAdapter {
     }
 
     async fn get_short_term(&self) -> Result<Vec<Message>> {
-        Ok(self.history.messages())
+        Ok(sync::read(&self.history).messages())
     }
 
-    async fn clear_short_term(&mut self) -> Result<()> {
-        self.history.clear();
+    async fn clear_short_term(&self) -> Result<()> {
+        sync::write(&self.history).clear();
         Ok(())
     }
 }
@@ -282,7 +321,7 @@ impl Memory {
     /// Store a message
     ///
     /// Does nothing when short-term memory is switched off.
-    pub async fn store(&mut self, message: Message) -> Result<()> {
+    pub async fn store(&self, message: Message) -> Result<()> {
         if self.config.use_short_term {
             self.adapter.store_short_term(message).await?;
         }
@@ -294,7 +333,7 @@ impl Memory {
     ///
     /// Does nothing when short-term memory is switched off. As atomic as the
     /// adapter's [`MemoryAdapter::store_turn`].
-    pub async fn store_turn(&mut self, messages: Vec<Message>) -> Result<()> {
+    pub async fn store_turn(&self, messages: Vec<Message>) -> Result<()> {
         if self.config.use_short_term && !messages.is_empty() {
             self.adapter.store_turn(messages).await?;
         }
@@ -326,7 +365,7 @@ impl Memory {
     ///
     /// Fails if `use_long_term` is off or the adapter has no long-term memory.
     pub async fn store_long_term(
-        &mut self,
+        &self,
         text: &str,
         metadata: Option<serde_json::Value>,
     ) -> Result<()> {
@@ -352,7 +391,7 @@ impl Memory {
     }
 
     /// Clear memory
-    pub async fn clear(&mut self) -> Result<()> {
+    pub async fn clear(&self) -> Result<()> {
         self.adapter.clear_short_term().await
     }
 
@@ -428,7 +467,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_in_memory_adapter() {
-        let mut adapter = InMemoryAdapter::default();
+        let adapter = InMemoryAdapter::default();
 
         adapter
             .store_short_term(Message::user("Hello world"))
@@ -556,7 +595,7 @@ mod tests {
                 Message::assistant("a"),
             ]
         };
-        let mut memory = Memory::in_memory(MemoryConfig::new().max_messages(5));
+        let memory = Memory::in_memory(MemoryConfig::new().max_messages(5));
         memory.store_turn(turn()).await.unwrap();
         memory.store_turn(turn()).await.unwrap();
         // 8 messages do not fit, so the first turn goes as a whole.
@@ -565,29 +604,29 @@ mod tests {
 
     /// An adapter written before `store_turn` existed.
     #[derive(Default)]
-    struct Minimal(Vec<Message>);
+    struct Minimal(RwLock<Vec<Message>>);
 
     #[async_trait]
     impl MemoryAdapter for Minimal {
-        async fn store_short_term(&mut self, message: Message) -> Result<()> {
-            self.0.push(message);
+        async fn store_short_term(&self, message: Message) -> Result<()> {
+            sync::write(&self.0).push(message);
             Ok(())
         }
         async fn search_short_term(&self, _: &str, _: usize) -> Result<Vec<Message>> {
-            Ok(self.0.clone())
+            Ok(sync::read(&self.0).clone())
         }
         async fn get_short_term(&self) -> Result<Vec<Message>> {
-            Ok(self.0.clone())
+            Ok(sync::read(&self.0).clone())
         }
-        async fn clear_short_term(&mut self) -> Result<()> {
-            self.0.clear();
+        async fn clear_short_term(&self) -> Result<()> {
+            sync::write(&self.0).clear();
             Ok(())
         }
     }
 
     #[tokio::test]
     async fn existing_adapters_get_store_turn_in_order() {
-        let mut memory = Memory::new(Minimal::default(), MemoryConfig::new());
+        let memory = Memory::new(Minimal::default(), MemoryConfig::new());
         let turn = vec![Message::user("q"), Message::assistant("a")];
         memory.store_turn(turn).await.unwrap();
         let roles: Vec<_> = memory
@@ -604,8 +643,8 @@ mod tests {
     async fn short_term_off_neither_stores_nor_recalls() {
         let mut config = MemoryConfig::new();
         config.use_short_term = false;
-        let old = Minimal(vec![Message::user("from before")]);
-        let mut memory = Memory::new(old, config);
+        let old = Minimal(RwLock::new(vec![Message::user("from before")]));
+        let memory = Memory::new(old, config);
         memory.store_turn(vec![Message::user("new")]).await.unwrap();
 
         assert!(memory.history().await.unwrap().is_empty());
@@ -614,13 +653,13 @@ mod tests {
 
     #[tokio::test]
     async fn long_term_memory_never_pretends() {
-        let mut off = Memory::new(Minimal::default(), MemoryConfig::new());
+        let off = Memory::new(Minimal::default(), MemoryConfig::new());
         assert!(matches!(
             off.store_long_term("x", None).await,
             Err(Error::Config(_))
         ));
 
-        let mut on = Memory::new(Minimal::default(), MemoryConfig::new().with_long_term());
+        let on = Memory::new(Minimal::default(), MemoryConfig::new().with_long_term());
         assert!(matches!(
             on.store_long_term("x", None).await,
             Err(Error::Unsupported(_))

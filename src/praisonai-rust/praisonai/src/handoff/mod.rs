@@ -1499,7 +1499,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_target_gets_the_filtered_history() {
         let llm = mock(&["done"]);
-        let mut memory = Memory::default_memory();
+        let memory = Memory::default_memory();
         let history = [
             Message::system("secret rules"),
             Message::user("I am customer 5"),
@@ -1556,7 +1556,7 @@ pub(crate) mod tests {
         asks.tool_calls = Some(vec![call]);
         let mut says = Message::assistant("Found it");
         says.reasoning_content = Some("x".repeat(40_000));
-        let mut memory = Memory::default_memory();
+        let memory = Memory::default_memory();
         for message in [
             Message::user("I am customer 5"),
             asks,
@@ -1936,7 +1936,7 @@ pub(crate) mod tests {
         struct Stuck;
         #[async_trait::async_trait]
         impl MemoryAdapter for Stuck {
-            async fn store_short_term(&mut self, _: Message) -> Result<()> {
+            async fn store_short_term(&self, _: Message) -> Result<()> {
                 Ok(())
             }
             async fn search_short_term(&self, _: &str, _: usize) -> Result<Vec<Message>> {
@@ -1945,7 +1945,7 @@ pub(crate) mod tests {
             async fn get_short_term(&self) -> Result<Vec<Message>> {
                 std::future::pending().await
             }
-            async fn clear_short_term(&mut self) -> Result<()> {
+            async fn clear_short_term(&self) -> Result<()> {
                 Ok(())
             }
         }

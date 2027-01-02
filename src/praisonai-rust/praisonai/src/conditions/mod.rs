@@ -66,6 +66,16 @@ pub trait ConditionProtocol: Send + Sync {
     }
 }
 
+impl<T: ConditionProtocol + ?Sized> ConditionProtocol for std::sync::Arc<T> {
+    fn evaluate(&self, context: &HashMap<String, serde_json::Value>) -> bool {
+        (**self).evaluate(context)
+    }
+
+    fn try_evaluate(&self, context: &HashMap<String, serde_json::Value>) -> Result<bool> {
+        (**self).try_evaluate(context)
+    }
+}
+
 /// Extended protocol for conditions that support routing to targets.
 ///
 /// This extends ConditionProtocol with the ability to return target
@@ -82,6 +92,12 @@ pub trait RoutingConditionProtocol: ConditionProtocol {
     /// List of target task/step names to route to.
     /// Returns empty list if no match found.
     fn get_target(&self, context: &HashMap<String, serde_json::Value>) -> Vec<String>;
+}
+
+impl<T: RoutingConditionProtocol + ?Sized> RoutingConditionProtocol for std::sync::Arc<T> {
+    fn get_target(&self, context: &HashMap<String, serde_json::Value>) -> Vec<String> {
+        (**self).get_target(context)
+    }
 }
 
 /// Simple expression-based condition.

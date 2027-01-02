@@ -396,8 +396,8 @@ impl AgentBuilder {
     /// are restored into short-term memory (unless [`with_memory`](Self::with_memory)
     /// was already pre-populated with messages); each completed turn is appended
     /// atomically to the store. Zero overhead when not configured.
-    pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
-        self.session_store = Some(store);
+    pub fn session_store(mut self, store: impl SessionStore + 'static) -> Self {
+        self.session_store = Some(Arc::new(store));
         self
     }
 

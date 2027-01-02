@@ -630,7 +630,7 @@ struct GatedMemory {
 
 #[async_trait::async_trait]
 impl MemoryAdapter for GatedMemory {
-    async fn store_short_term(&mut self, message: Message) -> Result<()> {
+    async fn store_short_term(&self, message: Message) -> Result<()> {
         self.inner.store_short_term(message).await?;
         self.stored.notify_one();
         self.permits.acquire().await.unwrap().forget();
@@ -642,7 +642,7 @@ impl MemoryAdapter for GatedMemory {
     async fn get_short_term(&self) -> Result<Vec<Message>> {
         self.inner.get_short_term().await
     }
-    async fn clear_short_term(&mut self) -> Result<()> {
+    async fn clear_short_term(&self) -> Result<()> {
         self.inner.clear_short_term().await
     }
 }
@@ -715,7 +715,7 @@ async fn broken_tool_groups_in_the_history_are_not_sent() {
         ToolCall::new("x", "echo", "{}"),
         ToolCall::new("y", "echo", "{}"),
     ]);
-    let mut memory = Memory::in_memory(MemoryConfig::default());
+    let memory = Memory::in_memory(MemoryConfig::default());
     for message in [
         Message::tool("gone", "orphan"),
         Message::assistant("old answer"),
@@ -990,7 +990,7 @@ async fn session_store_auto_persists_and_restores_across_agents() {
 
     // clear_memory clears both in-memory and persisted session history.
     second.clear_memory().await.unwrap();
-    assert!(file_store.load("sess-1").unwrap().messages.is_empty());
+    assert!(file_store.load("sess-1").await.unwrap().messages.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -999,7 +999,8 @@ async fn session_store_auto_persists_and_restores_across_agents() {
 async fn session_store_commit_cancellation_and_clear_memory_invariants() {
     use crate::hooks::{HookEvent, HookRegistry, HookResult};
     use crate::session::{InMemorySessionStore, SessionData, SessionInfo, SessionStore};
-    use std::sync::{Barrier, Mutex as StdMutex};
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
 
     // 1. Cancelling commit while waiting for the memory write lock writes
     //    neither to disk nor to memory.
@@ -1016,43 +1017,44 @@ async fn session_store_commit_cancellation_and_clear_memory_invariants() {
     drop(writing);
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(a.history().await.unwrap().is_empty());
-    assert!(!store.exists("cancel-before-lock"));
+    assert!(!store.exists("cancel-before-lock").await);
 
     // 2. Cancelling while SessionStore::update is in flight finishes both the
     //    store update and memory.store_turn atomically (no disk/RAM desync).
     struct GatedStore {
         inner: InMemorySessionStore,
-        entered: Arc<Barrier>,
-        release: Arc<Barrier>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
     }
+    #[async_trait::async_trait]
     impl SessionStore for GatedStore {
-        fn load(&self, id: &str) -> Result<SessionData> {
-            self.inner.load(id)
+        async fn load(&self, id: &str) -> Result<SessionData> {
+            self.inner.load(id).await
         }
-        fn save(&self, data: &SessionData) -> Result<()> {
-            self.inner.save(data)
+        async fn save(&self, data: &SessionData) -> Result<()> {
+            self.inner.save(data).await
         }
-        fn update(
+        async fn update(
             &self,
             id: &str,
-            mutate: &mut dyn FnMut(&mut SessionData),
+            mutate: Box<dyn FnOnce(&mut SessionData) + Send>,
         ) -> Result<SessionData> {
-            self.entered.wait();
-            self.release.wait();
-            self.inner.update(id, mutate)
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.update(id, mutate).await
         }
-        fn delete(&self, id: &str) -> Result<()> {
-            self.inner.delete(id)
+        async fn delete(&self, id: &str) -> Result<()> {
+            self.inner.delete(id).await
         }
-        fn exists(&self, id: &str) -> bool {
-            self.inner.exists(id)
+        async fn exists(&self, id: &str) -> bool {
+            self.inner.exists(id).await
         }
-        fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
-            self.inner.list(limit)
+        async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+            self.inner.list(limit).await
         }
     }
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let gated = Arc::new(GatedStore {
         inner: InMemorySessionStore::new(),
         entered: Arc::clone(&entered),
@@ -1065,21 +1067,19 @@ async fn session_store_commit_cancellation_and_clear_memory_invariants() {
         .build()
         .unwrap();
     let mut chat_fut = Box::pin(b.chat("hello"));
-    let entered_clone = Arc::clone(&entered);
-    let waiter = tokio::task::spawn_blocking(move || entered_clone.wait());
     tokio::select! {
         _ = &mut chat_fut => panic!("chat finished while store was gated"),
-        _ = waiter => {}
+        _ = entered.notified() => {}
     }
     // Cancel the caller future right while store.update is running.
     drop(chat_fut);
-    let release_clone = Arc::clone(&release);
-    tokio::task::spawn_blocking(move || release_clone.wait())
-        .await
-        .unwrap();
+    release.notify_one();
     // Waiting on memory read synchronizes with the spawned commit finishing.
     assert_eq!(b.history().await.unwrap().len(), 2);
-    assert_eq!(gated.load("cancel-mid-update").unwrap().messages.len(), 2);
+    assert_eq!(
+        gated.load("cancel-mid-update").await.unwrap().messages.len(),
+        2
+    );
 
     // 3. clear_memory on a nonexistent session does not create a spurious entry
     //    and still allows SessionStart to fire BEFORE BeforeAgent on first chat.
@@ -1100,7 +1100,7 @@ async fn session_store_commit_cancellation_and_clear_memory_invariants() {
         .build()
         .unwrap();
     c.clear_memory().await.unwrap();
-    assert!(!fresh_store.exists("fresh-clear"));
+    assert!(!fresh_store.exists("fresh-clear").await);
     assert_eq!(c.chat("yo").await.unwrap(), "hi");
     assert_eq!(
         *order.lock().unwrap(),
@@ -1111,35 +1111,36 @@ async fn session_store_commit_cancellation_and_clear_memory_invariants() {
     struct FailClearStore {
         inner: InMemorySessionStore,
     }
+    #[async_trait::async_trait]
     impl SessionStore for FailClearStore {
-        fn load(&self, id: &str) -> Result<SessionData> {
-            self.inner.load(id)
+        async fn load(&self, id: &str) -> Result<SessionData> {
+            self.inner.load(id).await
         }
-        fn save(&self, data: &SessionData) -> Result<()> {
-            self.inner.save(data)
+        async fn save(&self, data: &SessionData) -> Result<()> {
+            self.inner.save(data).await
         }
-        fn update(
+        async fn update(
             &self,
             id: &str,
-            mutate: &mut dyn FnMut(&mut SessionData),
+            mutate: Box<dyn FnOnce(&mut SessionData) + Send>,
         ) -> Result<SessionData> {
-            let mut probe = self.inner.load(id)?;
+            let mut probe = self.inner.load(id).await?;
             let before = probe.messages.len();
             mutate(&mut probe);
             if before > 0 && probe.messages.is_empty() {
                 return Err(Error::memory("simulated disk clear failure"));
             }
-            self.inner.save(&probe)?;
+            self.inner.save(&probe).await?;
             Ok(probe)
         }
-        fn delete(&self, id: &str) -> Result<()> {
-            self.inner.delete(id)
+        async fn delete(&self, id: &str) -> Result<()> {
+            self.inner.delete(id).await
         }
-        fn exists(&self, id: &str) -> bool {
-            self.inner.exists(id)
+        async fn exists(&self, id: &str) -> bool {
+            self.inner.exists(id).await
         }
-        fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
-            self.inner.list(limit)
+        async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+            self.inner.list(limit).await
         }
     }
     let failing: Arc<dyn SessionStore> = Arc::new(FailClearStore {
@@ -1235,7 +1236,7 @@ fn clear_memory_and_history_do_not_panic_outside_tokio_runtime() {
     let mut data = SessionData::new("outside-tokio");
     data.add_message(SessionMessage::user("persisted question"));
     data.add_message(SessionMessage::assistant("persisted answer"));
-    store.save(&data).unwrap();
+    futures::executor::block_on(store.save(&data)).unwrap();
 
     let a = agent(&Script::new([]))
         .session_id("outside-tokio")
@@ -1246,7 +1247,12 @@ fn clear_memory_and_history_do_not_panic_outside_tokio_runtime() {
     let history = futures::executor::block_on(a.history()).unwrap();
     assert_eq!(history.len(), 2);
     futures::executor::block_on(a.clear_memory()).unwrap();
-    assert!(store.load("outside-tokio").unwrap().messages.is_empty());
+    assert!(
+        futures::executor::block_on(store.load("outside-tokio"))
+            .unwrap()
+            .messages
+            .is_empty()
+    );
     assert!(futures::executor::block_on(a.history()).unwrap().is_empty());
 }
 
@@ -1260,10 +1266,10 @@ async fn commit_memory_failure_does_not_write_to_session_store() {
 
     #[async_trait::async_trait]
     impl MemoryAdapter for FailingStoreTurnMemory {
-        async fn store_short_term(&mut self, _message: Message) -> Result<()> {
+        async fn store_short_term(&self, _message: Message) -> Result<()> {
             Err(Error::memory("simulated memory write failure"))
         }
-        async fn store_turn(&mut self, _messages: Vec<Message>) -> Result<()> {
+        async fn store_turn(&self, _messages: Vec<Message>) -> Result<()> {
             Err(Error::memory("simulated memory write failure"))
         }
         async fn search_short_term(&self, _query: &str, _limit: usize) -> Result<Vec<Message>> {
@@ -1272,7 +1278,7 @@ async fn commit_memory_failure_does_not_write_to_session_store() {
         async fn get_short_term(&self) -> Result<Vec<Message>> {
             Ok(Vec::new())
         }
-        async fn clear_short_term(&mut self) -> Result<()> {
+        async fn clear_short_term(&self) -> Result<()> {
             Ok(())
         }
     }
@@ -1291,7 +1297,7 @@ async fn commit_memory_failure_does_not_write_to_session_store() {
         "{err}"
     );
     assert!(
-        !store.exists("no-split-brain"),
+        !store.exists("no-split-brain").await,
         "failing memory commit must not persist to session store"
     );
 }
@@ -1302,26 +1308,27 @@ async fn commit_session_store_failure_does_not_mutate_in_memory_history() {
 
     struct FailingUpdateStore;
 
+    #[async_trait::async_trait]
     impl SessionStore for FailingUpdateStore {
-        fn save(&self, _data: &SessionData) -> Result<()> {
+        async fn save(&self, _data: &SessionData) -> Result<()> {
             Err(Error::memory("simulated disk write failure"))
         }
-        fn load(&self, session_id: &str) -> Result<SessionData> {
+        async fn load(&self, session_id: &str) -> Result<SessionData> {
             Ok(SessionData::new(session_id))
         }
-        fn delete(&self, _session_id: &str) -> Result<()> {
+        async fn delete(&self, _session_id: &str) -> Result<()> {
             Ok(())
         }
-        fn exists(&self, _session_id: &str) -> bool {
+        async fn exists(&self, _session_id: &str) -> bool {
             false
         }
-        fn list(&self, _limit: usize) -> Result<Vec<SessionInfo>> {
+        async fn list(&self, _limit: usize) -> Result<Vec<SessionInfo>> {
             Ok(Vec::new())
         }
-        fn update(
+        async fn update(
             &self,
             _session_id: &str,
-            _mutate: &mut dyn FnMut(&mut SessionData),
+            _mutate: Box<dyn FnOnce(&mut SessionData) + Send>,
         ) -> Result<SessionData> {
             Err(Error::memory("simulated disk write failure"))
         }
@@ -1342,5 +1349,87 @@ async fn commit_session_store_failure_does_not_mutate_in_memory_history() {
     assert!(
         a.history().await.unwrap().is_empty(),
         "failing session store commit must not leave partial turn in RAM"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_clear_memory_mid_store_update_clears_both_disk_and_ram() {
+    use crate::session::{InMemorySessionStore, SessionData, SessionInfo, SessionStore};
+    use tokio::sync::Notify;
+
+    struct GatedClearStore {
+        inner: InMemorySessionStore,
+        gate_next: std::sync::atomic::AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for GatedClearStore {
+        async fn save(&self, data: &SessionData) -> Result<()> {
+            self.inner.save(data).await
+        }
+        async fn load(&self, session_id: &str) -> Result<SessionData> {
+            self.inner.load(session_id).await
+        }
+        async fn delete(&self, session_id: &str) -> Result<()> {
+            self.inner.delete(session_id).await
+        }
+        async fn exists(&self, session_id: &str) -> bool {
+            self.inner.exists(session_id).await
+        }
+        async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+            self.inner.list(limit).await
+        }
+        async fn update(
+            &self,
+            session_id: &str,
+            mutate: Box<dyn FnOnce(&mut SessionData) + Send>,
+        ) -> Result<SessionData> {
+            if self.gate_next.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.update(session_id, mutate).await
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(GatedClearStore {
+        inner: InMemorySessionStore::new(),
+        gate_next: std::sync::atomic::AtomicBool::new(false),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+
+    let a = agent(&Script::new([text("reply")]))
+        .session_id("cancel-clear")
+        .session_store(Arc::clone(&store))
+        .build()
+        .unwrap();
+    a.chat("hello").await.unwrap();
+    assert_eq!(a.history().await.unwrap().len(), 2);
+
+    store
+        .gate_next
+        .store(true, std::sync::atomic::Ordering::Release);
+    {
+        let clear = a.clear_memory();
+        tokio::pin!(clear);
+        tokio::select! {
+            _ = &mut clear => panic!("clear should be waiting on gate"),
+            _ = entered.notified() => {}
+        }
+    }
+
+    release.notify_one();
+    assert!(
+        a.history().await.unwrap().is_empty(),
+        "cancelling clear_memory mid-store update must still finish clearing RAM"
+    );
+    assert!(
+        store.load("cancel-clear").await.unwrap().messages.is_empty(),
+        "session store must also be cleared"
     );
 }

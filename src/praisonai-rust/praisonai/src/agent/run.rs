@@ -77,15 +77,14 @@ impl SessionLink {
         }
     }
 
-    /// Restore prior session messages into memory once (without blocking the
-    /// Tokio worker thread when running inside Tokio). Coordinated under the
+    /// Restore prior session messages into memory once. Coordinated under the
     /// `memory` write lock so it cannot race with [`Agent::clear_memory`] or
     /// [`Engine::commit`].
     async fn ensure_loaded(&self, session_id: &str, memory: &Arc<RwLock<Memory>>) -> Result<()> {
         if self.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut mem = Arc::clone(memory).write_owned().await;
+        let mem = Arc::clone(memory).write_owned().await;
         if self.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -93,16 +92,7 @@ impl SessionLink {
             self.loaded.store(true, Ordering::Release);
             return Ok(());
         }
-        let in_tokio = tokio::runtime::Handle::try_current().is_ok();
-        let data = if in_tokio {
-            let store = Arc::clone(&self.store);
-            let id = session_id.to_string();
-            tokio::task::spawn_blocking(move || store.load(&id))
-                .await
-                .map_err(|e| Error::memory(format!("loading session failed: {e}")))??
-        } else {
-            self.store.load(session_id)?
-        };
+        let data = self.store.load(session_id).await?;
         if data.messages.is_empty() {
             self.loaded.store(true, Ordering::Release);
             return Ok(());
@@ -110,23 +100,20 @@ impl SessionLink {
         let max = mem.config().max_messages;
         let restored = complete_tool_turns(data.get_chat_history(Some(max)));
         let loaded = Arc::clone(&self.loaded);
-        if in_tokio {
-            tokio::spawn(async move {
-                if let Err(err) = mem.store_turn(restored).await {
-                    let _ = mem.clear().await;
-                    return Err(err);
-                }
-                loaded.store(true, Ordering::Release);
-                Ok(())
-            })
-            .await
-            .map_err(|e| Error::memory(format!("restoring session failed: {e}")))??;
-        } else {
+        let restore = async move {
             if let Err(err) = mem.store_turn(restored).await {
                 let _ = mem.clear().await;
                 return Err(err);
             }
             loaded.store(true, Ordering::Release);
+            Ok(())
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(restore)
+                .await
+                .map_err(|e| Error::memory(format!("restoring session failed: {e}")))??;
+        } else {
+            restore.await?;
         }
         Ok(())
     }
@@ -787,7 +774,7 @@ impl Engine {
     /// it is stored. Only a memory backend that fails halfway can leave part of a
     /// turn; [`complete_tool_turns`] keeps that from breaking later runs.
     pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
-        let mut memory = Arc::clone(&self.memory).write_owned().await;
+        let memory = Arc::clone(&self.memory).write_owned().await;
         if let Some(session) = &self.session {
             let store = Arc::clone(&session.store);
             let id = self.session_id().to_string();
@@ -797,50 +784,55 @@ impl Engine {
                     turn.iter().map(SessionMessage::from).collect();
                 let mut previous: Option<(bool, Vec<SessionMessage>, Option<String>, String)> = None;
                 if !entries.is_empty() {
-                    let store_save = Arc::clone(&store);
-                    let id_save = id.clone();
-                    let name_save = name.clone();
-                    let entries_save = entries.clone();
-                    let prev = tokio::task::spawn_blocking(move || {
-                        let existed = store_save.exists(&id_save);
-                        let mut snapshot = None;
-                        store_save.update(&id_save, &mut |data| {
-                            snapshot = Some((
-                                existed,
-                                data.messages.clone(),
-                                data.agent_name.clone(),
-                                data.updated_at.clone(),
-                            ));
-                            if data.agent_name.is_none() {
-                                data.agent_name = Some(name_save.clone());
-                            }
-                            for entry in &entries_save {
-                                data.add_message(entry.clone());
-                            }
-                        })?;
-                        Ok::<_, Error>(snapshot)
-                    })
-                    .await
-                    .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
-                    previous = prev;
+                    let existed = store.exists(&id).await;
+                    let snapshot = Arc::new(std::sync::Mutex::new(None));
+                    let snapshot_ref = Arc::clone(&snapshot);
+                    store
+                        .update(
+                            &id,
+                            Box::new(move |data| {
+                                let snap = (
+                                    existed,
+                                    data.messages.clone(),
+                                    data.agent_name.clone(),
+                                    data.updated_at.clone(),
+                                );
+                                *snapshot_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(snap);
+                                if data.agent_name.is_none() {
+                                    data.agent_name = Some(name);
+                                }
+                                for entry in entries {
+                                    data.add_message(entry);
+                                }
+                            }),
+                        )
+                        .await?;
+                    previous = snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                 }
                 if let Err(mem_err) = memory.store_turn(turn).await {
                     if let Some((existed, prev_messages, prev_agent, prev_updated)) = previous {
-                        let rollback = tokio::task::spawn_blocking(move || {
-                            if !existed {
-                                store.delete(&id)
-                            } else {
-                                store
-                                    .update(&id, &mut |data| {
-                                        data.messages = prev_messages.clone();
-                                        data.agent_name = prev_agent.clone();
-                                        data.updated_at = prev_updated.clone();
-                                    })
-                                    .map(|_| ())
-                            }
-                        })
-                        .await;
-                        if let Ok(Err(rb_err)) = rollback {
+                        let rollback = if !existed {
+                            store.delete(&id).await
+                        } else {
+                            store
+                                .update(
+                                    &id,
+                                    Box::new(move |data| {
+                                        data.messages = prev_messages;
+                                        data.agent_name = prev_agent;
+                                        data.updated_at = prev_updated;
+                                    }),
+                                )
+                                .await
+                                .map(|_| ())
+                        };
+                        if let Err(rb_err) = rollback {
                             tracing::warn!(
                                 error = %rb_err,
                                 "failed to roll back session store after memory store_turn error"

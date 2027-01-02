@@ -36,11 +36,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::embedding::{best_first, length, similarity_of_length, EmbeddingProvider};
 use crate::error::{Error, Result};
+use crate::sync;
 
 mod index;
 use index::{chunk_result, Keyed, VectorIndex};
@@ -286,7 +287,7 @@ impl VectorRecord {
 #[async_trait]
 pub trait VectorStoreProtocol: Send + Sync {
     /// Add a record to the store, replacing any record with the same ID
-    async fn add(&mut self, record: VectorRecord) -> Result<String>;
+    async fn add(&self, record: VectorRecord) -> Result<String>;
 
     /// Search for similar records
     async fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResultItem>>;
@@ -295,13 +296,13 @@ pub trait VectorStoreProtocol: Send + Sync {
     async fn get(&self, id: &str) -> Result<Option<VectorRecord>>;
 
     /// Delete a record by ID
-    async fn delete(&mut self, id: &str) -> Result<bool>;
+    async fn delete(&self, id: &str) -> Result<bool>;
 
     /// Get all records
     async fn get_all(&self, limit: usize) -> Result<Vec<VectorRecord>>;
 
     /// Clear all records
-    async fn clear(&mut self) -> Result<()>;
+    async fn clear(&self) -> Result<()>;
 
     /// Get record count
     fn len(&self) -> usize;
@@ -312,13 +313,48 @@ pub trait VectorStoreProtocol: Send + Sync {
     }
 }
 
+#[async_trait]
+impl<T: VectorStoreProtocol + ?Sized> VectorStoreProtocol for Arc<T> {
+    async fn add(&self, record: VectorRecord) -> Result<String> {
+        (**self).add(record).await
+    }
+
+    async fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResultItem>> {
+        (**self).search(query_embedding, limit).await
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<VectorRecord>> {
+        (**self).get(id).await
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool> {
+        (**self).delete(id).await
+    }
+
+    async fn get_all(&self, limit: usize) -> Result<Vec<VectorRecord>> {
+        (**self).get_all(limit).await
+    }
+
+    async fn clear(&self) -> Result<()> {
+        (**self).clear().await
+    }
+
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    fn is_empty(&self) -> bool {
+        (**self).is_empty()
+    }
+}
+
 /// In-memory vector store implementation.
 ///
 /// Compares the query with every record. All vectors must have the same length.
 #[derive(Debug, Default)]
 pub struct InMemoryVectorStore {
     /// Each with the length of its vector.
-    records: Keyed<(VectorRecord, f64)>,
+    records: RwLock<Keyed<(VectorRecord, f64)>>,
 }
 
 impl InMemoryVectorStore {
@@ -328,8 +364,8 @@ impl InMemoryVectorStore {
     }
 
     /// Vectors of another length (from another model) would silently score 0.
-    fn check_dimensions(&self, vector: &[f32]) -> Result<()> {
-        match self.records.items().first() {
+    fn check_dimensions(records: &Keyed<(VectorRecord, f64)>, vector: &[f32]) -> Result<()> {
+        match records.items().first() {
             Some((first, _)) if first.embedding.len() != vector.len() => Err(Error::Embedding(format!(
                 "the store holds vectors of {} dimensions, got {}",
                 first.embedding.len(),
@@ -343,22 +379,25 @@ impl InMemoryVectorStore {
 
 #[async_trait]
 impl VectorStoreProtocol for InMemoryVectorStore {
-    async fn add(&mut self, record: VectorRecord) -> Result<String> {
-        self.check_dimensions(&record.embedding)?;
+    async fn add(&self, record: VectorRecord) -> Result<String> {
+        let mut records = sync::write(&self.records);
+        Self::check_dimensions(&records, &record.embedding)?;
         let id = record.id.clone();
         let length = length(&record.embedding);
-        self.records.insert(id.clone(), (record, length));
+        records.insert(id.clone(), (record, length));
         Ok(id)
     }
 
     async fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResultItem>> {
-        self.check_dimensions(query_embedding)?;
+        let records = sync::read(&self.records);
+        Self::check_dimensions(&records, query_embedding)?;
         let query_length = length(query_embedding);
         let score = |record: &VectorRecord, length: f64| {
             similarity_of_length(query_embedding, query_length, &record.embedding, length)
         };
-        let records = self.records.items().iter();
         let mut scored: Vec<(f32, &VectorRecord)> = records
+            .items()
+            .iter()
             .map(|(record, length)| (score(record, *length), record))
             .collect();
 
@@ -375,25 +414,32 @@ impl VectorStoreProtocol for InMemoryVectorStore {
     }
 
     async fn get(&self, id: &str) -> Result<Option<VectorRecord>> {
-        Ok(self.records.get(id).map(|(record, _)| record.clone()))
+        Ok(sync::read(&self.records)
+            .get(id)
+            .map(|(record, _)| record.clone()))
     }
 
-    async fn delete(&mut self, id: &str) -> Result<bool> {
-        Ok(self.records.remove(id).is_some())
+    async fn delete(&self, id: &str) -> Result<bool> {
+        Ok(sync::write(&self.records).remove(id).is_some())
     }
 
     async fn get_all(&self, limit: usize) -> Result<Vec<VectorRecord>> {
-        let records = self.records.items().iter().take(limit);
-        Ok(records.map(|(record, _)| record.clone()).collect())
+        let records = sync::read(&self.records);
+        Ok(records
+            .items()
+            .iter()
+            .take(limit)
+            .map(|(record, _)| record.clone())
+            .collect())
     }
 
-    async fn clear(&mut self) -> Result<()> {
-        self.records.clear();
+    async fn clear(&self) -> Result<()> {
+        sync::write(&self.records).clear();
         Ok(())
     }
 
     fn len(&self) -> usize {
-        self.records.items().len()
+        sync::read(&self.records).items().len()
     }
 }
 
@@ -451,6 +497,17 @@ pub trait RetrieverProtocol: Send + Sync {
     fn strategy(&self) -> RetrievalStrategy;
 }
 
+#[async_trait]
+impl<T: RetrieverProtocol + ?Sized> RetrieverProtocol for Arc<T> {
+    async fn retrieve(&self, query: &str, limit: usize) -> Result<RetrievalResult> {
+        (**self).retrieve(query, limit).await
+    }
+
+    fn strategy(&self) -> RetrievalStrategy {
+        (**self).strategy()
+    }
+}
+
 // =============================================================================
 // RERANKER
 // =============================================================================
@@ -470,6 +527,13 @@ pub struct RerankResult {
 pub trait RerankerProtocol: Send + Sync {
     /// Rerank search results
     async fn rerank(&self, query: &str, items: Vec<SearchResultItem>, limit: usize) -> Result<RerankResult>;
+}
+
+#[async_trait]
+impl<T: RerankerProtocol + ?Sized> RerankerProtocol for Arc<T> {
+    async fn rerank(&self, query: &str, items: Vec<SearchResultItem>, limit: usize) -> Result<RerankResult> {
+        (**self).rerank(query, items, limit).await
+    }
 }
 
 /// Zero-dependency lexical reranker that blends query term overlap and
@@ -970,7 +1034,7 @@ pub trait KnowledgeStoreProtocol: Send + Sync {
 
     /// Add content to the store
     async fn add(
-        &mut self,
+        &self,
         content: &str,
         user_id: Option<&str>,
         agent_id: Option<&str>,
@@ -989,13 +1053,61 @@ pub trait KnowledgeStoreProtocol: Send + Sync {
     ) -> Result<SearchResult>;
 
     /// Update an item
-    async fn update(&mut self, item_id: &str, content: &str) -> Result<AddResult>;
+    async fn update(&self, item_id: &str, content: &str) -> Result<AddResult>;
 
     /// Delete an item
-    async fn delete(&mut self, item_id: &str) -> Result<bool>;
+    async fn delete(&self, item_id: &str) -> Result<bool>;
 
     /// Delete all items
-    async fn delete_all(&mut self, user_id: Option<&str>, agent_id: Option<&str>) -> Result<bool>;
+    async fn delete_all(&self, user_id: Option<&str>, agent_id: Option<&str>) -> Result<bool>;
+}
+
+#[async_trait]
+impl<T: KnowledgeStoreProtocol + ?Sized> KnowledgeStoreProtocol for Arc<T> {
+    async fn search(
+        &self,
+        query: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchResult> {
+        (**self).search(query, user_id, agent_id, limit).await
+    }
+
+    async fn add(
+        &self,
+        content: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        metadata: Option<HashMap<String, String>>,
+    ) -> Result<AddResult> {
+        (**self).add(content, user_id, agent_id, metadata).await
+    }
+
+    async fn get(&self, item_id: &str) -> Result<Option<SearchResultItem>> {
+        (**self).get(item_id).await
+    }
+
+    async fn get_all(
+        &self,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchResult> {
+        (**self).get_all(user_id, agent_id, limit).await
+    }
+
+    async fn update(&self, item_id: &str, content: &str) -> Result<AddResult> {
+        (**self).update(item_id, content).await
+    }
+
+    async fn delete(&self, item_id: &str) -> Result<bool> {
+        (**self).delete(item_id).await
+    }
+
+    async fn delete_all(&self, user_id: Option<&str>, agent_id: Option<&str>) -> Result<bool> {
+        (**self).delete_all(user_id, agent_id).await
+    }
 }
 
 // =============================================================================
@@ -1486,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_in_memory_vector_store() {
-        let mut store = InMemoryVectorStore::new();
+        let store = InMemoryVectorStore::new();
 
         let record = VectorRecord::new("1", "test text", vec![1.0, 0.0, 0.0]);
         store.add(record).await.unwrap();
@@ -1652,7 +1764,7 @@ mod tests {
 
     #[tokio::test]
     async fn vector_store_replaces_by_id_and_rejects_other_dimensions() {
-        let mut store = InMemoryVectorStore::new();
+        let store = InMemoryVectorStore::new();
         for (id, text) in [("1", "one"), ("2", "two"), ("3", "three"), ("1", "ONE")] {
             store.add(VectorRecord::new(id, text, vec![1.0, 0.0])).await.unwrap();
         }
@@ -1670,7 +1782,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_score_of_a_replaced_vector_is_that_of_the_new_one() {
-        let mut store = InMemoryVectorStore::new();
+        let store = InMemoryVectorStore::new();
         for vector in [vec![100.0, 0.0], vec![3.0, 4.0]] {
             store.add(VectorRecord::new("a", "text", vector.clone())).await.unwrap();
             let found = store.search(&[0.0, 2.0], 1).await.unwrap();

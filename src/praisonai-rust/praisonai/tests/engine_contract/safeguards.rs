@@ -89,10 +89,10 @@ async fn a_turn_is_stored_as_one_unit() {
     struct Transactional(InMemoryAdapter);
     #[async_trait]
     impl MemoryAdapter for Transactional {
-        async fn store_short_term(&mut self, message: Message) -> Result<()> {
+        async fn store_short_term(&self, message: Message) -> Result<()> {
             panic!("stored on its own: {message:?}")
         }
-        async fn store_turn(&mut self, messages: Vec<Message>) -> Result<()> {
+        async fn store_turn(&self, messages: Vec<Message>) -> Result<()> {
             self.0.store_turn(messages).await
         }
         async fn search_short_term(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
@@ -101,7 +101,7 @@ async fn a_turn_is_stored_as_one_unit() {
         async fn get_short_term(&self) -> Result<Vec<Message>> {
             self.0.get_short_term().await
         }
-        async fn clear_short_term(&mut self) -> Result<()> {
+        async fn clear_short_term(&self) -> Result<()> {
             self.0.clear_short_term().await
         }
     }

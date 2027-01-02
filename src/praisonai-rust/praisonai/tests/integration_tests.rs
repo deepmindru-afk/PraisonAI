@@ -187,7 +187,7 @@ async fn test_mock_provider_with_tool_calls() {
 
 #[tokio::test]
 async fn test_memory_store_and_retrieve() {
-    let mut memory = Memory::default_memory();
+    let memory = Memory::default_memory();
 
     memory.store(Message::user("Hello")).await.unwrap();
     memory.store(Message::assistant("Hi there!")).await.unwrap();
@@ -200,7 +200,7 @@ async fn test_memory_store_and_retrieve() {
 
 #[tokio::test]
 async fn test_memory_search() {
-    let mut memory = Memory::default_memory();
+    let memory = Memory::default_memory();
 
     memory
         .store(Message::user("Tell me about Rust"))
@@ -221,7 +221,7 @@ async fn test_memory_search() {
 
 #[tokio::test]
 async fn test_memory_clear() {
-    let mut memory = Memory::default_memory();
+    let memory = Memory::default_memory();
 
     memory.store(Message::user("Hello")).await.unwrap();
     memory.store(Message::assistant("Hi!")).await.unwrap();
@@ -359,8 +359,8 @@ fn test_session_data() {
     assert_eq!(limited.len(), 1);
 }
 
-#[test]
-fn test_in_memory_session_store() {
+#[tokio::test]
+async fn test_in_memory_session_store() {
     use praisonai::{InMemorySessionStore, SessionData, SessionMessage, SessionStore};
 
     let store = InMemorySessionStore::new();
@@ -368,29 +368,29 @@ fn test_in_memory_session_store() {
     // Create and save session
     let mut session = SessionData::new("test-mem");
     session.add_message(SessionMessage::user("Hello"));
-    store.save(&session).unwrap();
+    store.save(&session).await.unwrap();
 
-    assert!(store.exists("test-mem"));
+    assert!(store.exists("test-mem").await);
 
     // Load session
-    let loaded = store.load("test-mem").unwrap();
+    let loaded = store.load("test-mem").await.unwrap();
     assert_eq!(loaded.messages.len(), 1);
 
     // Delete session
-    store.delete("test-mem").unwrap();
-    assert!(!store.exists("test-mem"));
+    store.delete("test-mem").await.unwrap();
+    assert!(!store.exists("test-mem").await);
 }
 
-#[test]
-fn test_session_api() {
+#[tokio::test]
+async fn test_session_api() {
     use praisonai::{InMemorySessionStore, Session};
     use std::sync::Arc;
 
     let store = Arc::new(InMemorySessionStore::new());
-    let mut session = Session::with_store("api-test", store.clone());
+    let mut session = Session::with_store("api-test", store.clone()).await;
 
-    session.add_user_message("Hello").unwrap();
-    session.add_assistant_message("Hi!").unwrap();
+    session.add_user_message("Hello").await.unwrap();
+    session.add_assistant_message("Hi!").await.unwrap();
 
     assert_eq!(session.message_count(), 2);
     assert_eq!(session.id(), "api-test");
@@ -398,7 +398,7 @@ fn test_session_api() {
     let history = session.get_history(None);
     assert_eq!(history.len(), 2);
 
-    session.clear().unwrap();
+    session.clear().await.unwrap();
     assert_eq!(session.message_count(), 0);
 }
 

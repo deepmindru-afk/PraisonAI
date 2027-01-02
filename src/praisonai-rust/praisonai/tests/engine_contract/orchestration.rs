@@ -122,7 +122,7 @@ async fn a_session_continues_where_it_stopped() {
         .iter()
         .enumerate()
     {
-        let mut session = Session::load_from("s", store.clone()).unwrap();
+        let mut session = Session::load_from("s", store.clone()).await.unwrap();
         let mut memory = Memory::in_memory(MemoryConfig::new());
         session.restore_into(&mut memory).await.unwrap();
         let agent = agent(&server)
@@ -134,6 +134,7 @@ async fn a_session_continues_where_it_stopped() {
             turn(&agent, MODES[process], prompt).await.unwrap();
             session
                 .sync_history(&agent.history().await.unwrap())
+                .await
                 .unwrap();
         }
     }
@@ -143,6 +144,6 @@ async fn a_session_continues_where_it_stopped() {
     assert_eq!(&after[..before.len()], before);
     assert_eq!(requests[3].with_role("user"), ["first", "second", "third"]);
     assert_eq!(requests[3].with_role("assistant"), ["", "one", "two"]);
-    let session = Session::load_from("s", store).unwrap();
+    let session = Session::load_from("s", store).await.unwrap();
     assert_eq!(session.message_count(), 8);
 }

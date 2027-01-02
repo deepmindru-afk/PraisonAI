@@ -428,6 +428,13 @@ pub trait AsyncStreamCallback: Send + Sync {
     async fn on_event(&self, event: &StreamEvent);
 }
 
+#[async_trait]
+impl<T: AsyncStreamCallback + ?Sized> AsyncStreamCallback for Arc<T> {
+    async fn on_event(&self, event: &StreamEvent) {
+        (**self).on_event(event).await;
+    }
+}
+
 // =============================================================================
 // STREAM HANDLER
 // =============================================================================

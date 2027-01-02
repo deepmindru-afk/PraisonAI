@@ -1509,7 +1509,7 @@ async fn a_session_continues_with_its_tool_calls_in_a_new_agent() {
         .iter()
         .enumerate()
     {
-        let mut session = Session::load_from("s", store.clone()).unwrap();
+        let mut session = Session::load_from("s", store.clone()).await.unwrap();
         let mut memory = Memory::in_memory(MemoryConfig::default());
         session.restore_into(&mut memory).await.unwrap();
         let agent = agent(llm)
@@ -1521,6 +1521,7 @@ async fn a_session_continues_with_its_tool_calls_in_a_new_agent() {
         agent.chat(&format!("run {run}")).await.unwrap();
         session
             .sync_history(&agent.history().await.unwrap())
+            .await
             .unwrap();
 
         if run == 1 {

@@ -304,12 +304,20 @@ pub struct CriteriaResult {
 // =============================================================================
 
 /// Base trait for evaluators.
-pub trait Evaluator {
+pub trait Evaluator: Send + Sync {
     /// Result type for this evaluator.
     type Result;
 
     /// Run the evaluation.
     fn evaluate(&self) -> Self::Result;
+}
+
+impl<T: Evaluator + ?Sized> Evaluator for std::sync::Arc<T> {
+    type Result = T::Result;
+
+    fn evaluate(&self) -> Self::Result {
+        (**self).evaluate()
+    }
 }
 
 /// Configuration for evaluators. Those of this crate use only the threshold.

@@ -314,28 +314,24 @@ impl Agent {
     /// Clear conversation memory (and persisted session messages, if a session
     /// store is attached).
     pub async fn clear_memory(&self) -> Result<()> {
-        let mut memory = Arc::clone(&self.engine.memory).write_owned().await;
+        let memory = Arc::clone(&self.engine.memory).write_owned().await;
         if let Some(session) = &self.engine.session {
             let store = Arc::clone(&session.store);
             let id = self.engine.session_id().to_string();
+            let clear_both = async move {
+                if store.exists(&id).await {
+                    store
+                        .update(&id, Box::new(crate::session::SessionData::clear))
+                        .await?;
+                }
+                memory.clear().await
+            };
             if tokio::runtime::Handle::try_current().is_ok() {
-                return tokio::spawn(async move {
-                    tokio::task::spawn_blocking(move || {
-                        if store.exists(&id) {
-                            store.update(&id, &mut |data| data.clear())?;
-                        }
-                        Ok::<(), Error>(())
-                    })
+                return tokio::spawn(clear_both)
                     .await
-                    .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
-                    memory.clear().await
-                })
-                .await
-                .map_err(|e| Error::memory(format!("clearing memory failed: {e}")))?;
+                    .map_err(|e| Error::memory(format!("clearing memory failed: {e}")))?;
             }
-            if store.exists(&id) {
-                store.update(&id, &mut |data| data.clear())?;
-            }
+            return clear_both.await;
         }
         memory.clear().await
     }

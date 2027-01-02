@@ -19,6 +19,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -382,10 +383,10 @@ pub trait SandboxProtocol: Send + Sync {
     fn sandbox_type(&self) -> &str;
 
     /// Start/initialize the sandbox environment.
-    async fn start(&mut self) -> Result<()>;
+    async fn start(&self) -> Result<()>;
 
     /// Stop/cleanup the sandbox environment.
-    async fn stop(&mut self) -> Result<()>;
+    async fn stop(&self) -> Result<()>;
 
     /// Execute code in the sandbox.
     async fn execute(
@@ -428,10 +429,84 @@ pub trait SandboxProtocol: Send + Sync {
     fn get_status(&self) -> SandboxStatusInfo;
 
     /// Clean up sandbox resources.
-    async fn cleanup(&mut self) -> Result<()>;
+    async fn cleanup(&self) -> Result<()>;
 
     /// Reset sandbox to initial state.
-    async fn reset(&mut self) -> Result<()>;
+    async fn reset(&self) -> Result<()>;
+}
+
+#[async_trait]
+impl<T: SandboxProtocol + ?Sized> SandboxProtocol for Arc<T> {
+    fn is_available(&self) -> bool {
+        (**self).is_available()
+    }
+
+    fn sandbox_type(&self) -> &str {
+        (**self).sandbox_type()
+    }
+
+    async fn start(&self) -> Result<()> {
+        (**self).start().await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        (**self).stop().await
+    }
+
+    async fn execute(
+        &self,
+        code: &str,
+        language: &str,
+        limits: Option<ResourceLimits>,
+        env: Option<HashMap<String, String>>,
+        working_dir: Option<String>,
+    ) -> Result<SandboxResult> {
+        (**self).execute(code, language, limits, env, working_dir).await
+    }
+
+    async fn execute_file(
+        &self,
+        file_path: &str,
+        args: Option<Vec<String>>,
+        limits: Option<ResourceLimits>,
+        env: Option<HashMap<String, String>>,
+    ) -> Result<SandboxResult> {
+        (**self).execute_file(file_path, args, limits, env).await
+    }
+
+    async fn run_command(
+        &self,
+        command: &str,
+        limits: Option<ResourceLimits>,
+        env: Option<HashMap<String, String>>,
+        working_dir: Option<String>,
+    ) -> Result<SandboxResult> {
+        (**self).run_command(command, limits, env, working_dir).await
+    }
+
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<bool> {
+        (**self).write_file(path, content).await
+    }
+
+    async fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        (**self).read_file(path).await
+    }
+
+    async fn list_files(&self, path: &str) -> Result<Vec<String>> {
+        (**self).list_files(path).await
+    }
+
+    fn get_status(&self) -> SandboxStatusInfo {
+        (**self).get_status()
+    }
+
+    async fn cleanup(&self) -> Result<()> {
+        (**self).cleanup().await
+    }
+
+    async fn reset(&self) -> Result<()> {
+        (**self).reset().await
+    }
 }
 
 /// Sandbox status information.

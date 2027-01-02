@@ -148,6 +148,20 @@ pub trait Guardrail: Send + Sync {
     }
 }
 
+impl<T: Guardrail + ?Sized> Guardrail for Arc<T> {
+    fn validate(&self, output: &str) -> GuardrailResult {
+        (**self).validate(output)
+    }
+
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn description(&self) -> &str {
+        (**self).description()
+    }
+}
+
 /// Trait for asynchronous guardrail validation.
 #[async_trait]
 pub trait AsyncGuardrail: Send + Sync {
@@ -162,6 +176,21 @@ pub trait AsyncGuardrail: Send + Sync {
     /// Get guardrail description
     fn description(&self) -> &str {
         "An async guardrail for validating agent output"
+    }
+}
+
+#[async_trait]
+impl<T: AsyncGuardrail + ?Sized> AsyncGuardrail for Arc<T> {
+    async fn validate(&self, output: &str) -> GuardrailResult {
+        (**self).validate(output).await
+    }
+
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn description(&self) -> &str {
+        (**self).description()
     }
 }
 

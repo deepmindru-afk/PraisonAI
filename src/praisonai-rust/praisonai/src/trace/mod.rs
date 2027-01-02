@@ -375,6 +375,12 @@ pub trait TraceExporter: Send + Sync {
     fn export(&self, trace: &TraceContext) -> std::result::Result<(), Box<dyn std::error::Error>>;
 }
 
+impl<T: TraceExporter + ?Sized> TraceExporter for Arc<T> {
+    fn export(&self, trace: &TraceContext) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        (**self).export(trace)
+    }
+}
+
 /// Console exporter (prints to stdout). Attributes are not printed.
 #[derive(Debug, Default)]
 pub struct ConsoleExporter;
@@ -658,13 +664,27 @@ impl ContextEvent {
 /// Protocol trait for context trace sinks.
 pub trait ContextTraceSinkProtocol: Send + Sync {
     /// Record a context event.
-    fn record(&mut self, event: ContextEvent);
-    
+    fn record(&self, event: ContextEvent);
+
     /// Get all recorded events.
-    fn events(&self) -> &[ContextEvent];
-    
+    fn events(&self) -> Vec<ContextEvent>;
+
     /// Clear all events.
-    fn clear(&mut self);
+    fn clear(&self);
+}
+
+impl<T: ContextTraceSinkProtocol + ?Sized> ContextTraceSinkProtocol for Arc<T> {
+    fn record(&self, event: ContextEvent) {
+        (**self).record(event);
+    }
+
+    fn events(&self) -> Vec<ContextEvent> {
+        (**self).events()
+    }
+
+    fn clear(&self) {
+        (**self).clear();
+    }
 }
 
 /// No-op sink (does nothing, zero overhead).
@@ -672,22 +692,24 @@ pub trait ContextTraceSinkProtocol: Send + Sync {
 pub struct ContextNoOpSink;
 
 impl ContextTraceSinkProtocol for ContextNoOpSink {
-    fn record(&mut self, _event: ContextEvent) {}
-    fn events(&self) -> &[ContextEvent] { &[] }
-    fn clear(&mut self) {}
+    fn record(&self, _event: ContextEvent) {}
+    fn events(&self) -> Vec<ContextEvent> {
+        Vec::new()
+    }
+    fn clear(&self) {}
 }
 
 /// List sink (stores the most recent events in memory, 10,000 by default).
 #[derive(Debug)]
 pub struct ContextListSink {
-    events: Vec<ContextEvent>,
+    events: RwLock<Vec<ContextEvent>>,
     max_events: usize,
 }
 
 impl Default for ContextListSink {
     fn default() -> Self {
         Self {
-            events: Vec::new(),
+            events: RwLock::new(Vec::new()),
             max_events: DEFAULT_MAX_EVENTS,
         }
     }
@@ -707,22 +729,24 @@ impl ContextListSink {
 }
 
 impl ContextTraceSinkProtocol for ContextListSink {
-    fn record(&mut self, event: ContextEvent) {
-        self.events.push(event);
+    fn record(&self, event: ContextEvent) {
+        let mut events = write(&self.events);
+        events.push(event);
         // Let it grow to twice the limit, so that not every event moves all
         // the others. `events` hides the surplus.
-        if self.events.len() >= self.max_events.saturating_mul(2) {
-            let surplus = self.events.len() - self.max_events;
-            self.events.drain(..surplus);
+        if events.len() >= self.max_events.saturating_mul(2) {
+            let surplus = events.len() - self.max_events;
+            events.drain(..surplus);
         }
     }
 
-    fn events(&self) -> &[ContextEvent] {
-        &self.events[self.events.len().saturating_sub(self.max_events)..]
+    fn events(&self) -> Vec<ContextEvent> {
+        let events = read(&self.events);
+        events[events.len().saturating_sub(self.max_events)..].to_vec()
     }
-    
-    fn clear(&mut self) {
-        self.events.clear();
+
+    fn clear(&self) {
+        write(&self.events).clear();
     }
 }
 
@@ -854,7 +878,7 @@ impl ContextTraceEmitter {
     }
 
     /// Emit an event.
-    pub fn emit(&mut self, mut event: ContextEvent) {
+    pub fn emit(&self, mut event: ContextEvent) {
         if self.redact {
             event.input.iter_mut().for_each(redact);
             event.output.iter_mut().for_each(redact);
@@ -867,17 +891,17 @@ impl ContextTraceEmitter {
     }
 
     /// Get events.
-    pub fn events(&self) -> &[ContextEvent] {
+    pub fn events(&self) -> Vec<ContextEvent> {
         self.sink.events()
     }
 
     /// Clear events.
-    pub fn clear(&mut self) {
+    pub fn clear(&self) {
         self.sink.clear();
     }
 
     /// Emit agent start event.
-    pub fn agent_start(&mut self, agent_id: &str, agent_name: &str, input: &str) {
+    pub fn agent_start(&self, agent_id: &str, agent_name: &str, input: &str) {
         self.emit(
             ContextEvent::new(ContextEventType::AgentStart, "agent_start")
                 .agent(agent_id, agent_name)
@@ -886,7 +910,7 @@ impl ContextTraceEmitter {
     }
 
     /// Emit agent end event.
-    pub fn agent_end(&mut self, agent_id: &str, agent_name: &str, output: &str, duration_ms: u64) {
+    pub fn agent_end(&self, agent_id: &str, agent_name: &str, output: &str, duration_ms: u64) {
         self.emit(
             ContextEvent::new(ContextEventType::AgentEnd, "agent_end")
                 .agent(agent_id, agent_name)
@@ -896,7 +920,7 @@ impl ContextTraceEmitter {
     }
 
     /// Emit tool start event.
-    pub fn tool_start(&mut self, tool_name: &str, args: serde_json::Value) {
+    pub fn tool_start(&self, tool_name: &str, args: serde_json::Value) {
         self.emit(
             ContextEvent::new(ContextEventType::ToolStart, "tool_start")
                 .tool(tool_name)
@@ -905,7 +929,7 @@ impl ContextTraceEmitter {
     }
 
     /// Emit tool end event.
-    pub fn tool_end(&mut self, tool_name: &str, result: serde_json::Value, duration_ms: u64) {
+    pub fn tool_end(&self, tool_name: &str, result: serde_json::Value, duration_ms: u64) {
         self.emit(
             ContextEvent::new(ContextEventType::ToolEnd, "tool_end")
                 .tool(tool_name)
@@ -960,7 +984,7 @@ fn millis_since(start: Instant) -> u64 {
 
 impl AgentRunRecorder {
     /// Record the start of a run of `agent`.
-    pub fn start(mut emitter: ContextTraceEmitter, agent: &Agent, prompt: &str) -> Self {
+    pub fn start(emitter: ContextTraceEmitter, agent: &Agent, prompt: &str) -> Self {
         emitter.agent_start(agent.id(), agent.name(), prompt);
         Self {
             emitter,
@@ -1204,14 +1228,15 @@ mod tests {
         assert_eq!(trace.span_stack.len(), 2 * MAX_SPANS);
 
         for max in [0, 1, 3] {
-            let mut sink = ContextListSink::new().with_max_events(max);
+            let sink = ContextListSink::new().with_max_events(max);
             for i in 0..10 {
                 sink.record(ContextEvent::new(ContextEventType::Custom, i.to_string()));
-                assert!(sink.events().len() <= max && sink.events.len() <= 2 * max.max(1));
+                assert!(sink.events().len() <= max && read(&sink.events).len() <= 2 * max.max(1));
             }
-            assert_eq!(sink.events().len(), max);
+            let events = sink.events();
+            assert_eq!(events.len(), max);
             assert_eq!(
-                sink.events().last().map(|e| e.name.as_str()),
+                events.last().map(|e| e.name.as_str()),
                 (max > 0).then_some("9")
             );
         }
@@ -1239,7 +1264,7 @@ mod tests {
     fn secrets_are_redacted_before_the_sink() {
         // Put in at run time, so that scanners do not take this for a real one.
         let secret = "REDACT-ME";
-        let mut emitter = ContextTraceEmitter::with_list_sink();
+        let emitter = ContextTraceEmitter::with_list_sink();
         let args = json!({
             "apiKey": secret, "nested": [{"db_password": secret}], "author": "Ann",
             "url": format!("https://user:{secret}@host/?access_token={secret}&page=2"),
@@ -1251,11 +1276,11 @@ mod tests {
                 .error(format!("login failed: password={secret}"))
                 .metadata("token", json!(secret)),
         );
-        let shown = serde_json::to_string(emitter.events()).unwrap();
+        let shown = serde_json::to_string(&emitter.events()).unwrap();
         assert!(!shown.contains(secret), "{shown}");
         assert!(shown.contains("Ann") && shown.contains("page=2"), "{shown}");
 
-        let mut raw = ContextTraceEmitter::with_list_sink().with_redaction(false);
+        let raw = ContextTraceEmitter::with_list_sink().with_redaction(false);
         raw.tool_start("http", args.clone());
         assert_eq!(raw.events()[0].input, Some(args));
     }

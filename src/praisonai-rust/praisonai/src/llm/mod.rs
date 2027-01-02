@@ -606,6 +606,51 @@ pub trait LlmProvider: Send + Sync {
     fn model(&self) -> &str;
 }
 
+/// A shared LLM provider is a provider, so one `Arc<dyn LlmProvider>` can be
+/// passed wherever an `LlmProvider` is accepted.
+#[async_trait]
+impl<T: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<T> {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<LlmResponse> {
+        (**self).chat(messages, tools).await
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+        (**self).chat_stream(messages, tools).await
+    }
+
+    async fn chat_events(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<LlmEventStream> {
+        (**self).chat_events(messages, tools).await
+    }
+
+    async fn respond(&self, request: LlmRequest<'_>) -> Result<LlmResponse> {
+        (**self).respond(request).await
+    }
+
+    async fn respond_events(&self, request: LlmRequest<'_>) -> Result<LlmEventStream> {
+        (**self).respond_events(request).await
+    }
+
+    fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        (**self).supports_output_schema(request)
+    }
+
+    fn model(&self) -> &str {
+        (**self).model()
+    }
+}
+
 /// One request to a model. Build it with [`LlmRequest::new`]; new fields can be
 /// added.
 #[derive(Debug, Clone, Copy)]

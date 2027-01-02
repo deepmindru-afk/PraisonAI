@@ -324,14 +324,14 @@ use praisonai::{Agent, Memory, Session};
 #[tokio::main]
 async fn main() -> praisonai::Result<()> {
     // Empty if there is no such session yet. Kept in ~/.praisonai/sessions.
-    let mut session = Session::load("my-session")?;
+    let mut session = Session::load("my-session").await?;
     let mut memory = Memory::default_memory();
     session.restore_into(&mut memory).await?;
 
     let agent = Agent::new().with_memory(memory).build()?;
     println!("{}", agent.chat("What did we talk about?").await?);
 
-    session.sync_history(&agent.history().await?)?;
+    session.sync_history(&agent.history().await?).await?;
     Ok(())
 }
 ```

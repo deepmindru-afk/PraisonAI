@@ -2,7 +2,6 @@
 
 use std::io::{self, BufRead, IsTerminal};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -42,7 +41,7 @@ pub async fn run(
     if let Some(session_id) = session {
         builder = builder
             .session_id(session_id)
-            .session_store(Arc::new(session_store()));
+            .session_store(session_store());
     }
     let agent = builder.build()?;
 

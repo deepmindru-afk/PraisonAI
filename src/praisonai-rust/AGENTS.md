@@ -642,25 +642,27 @@ impl LlmProvider for MyProvider {
 
 ```rust
 use praisonai::{async_trait, MemoryAdapter, Message, Result};
+use std::sync::RwLock;
 
 #[derive(Default)]
-struct VecMemory(Vec<Message>);
+struct VecMemory(RwLock<Vec<Message>>);
 
 #[async_trait]
 impl MemoryAdapter for VecMemory {
-    async fn store_short_term(&mut self, message: Message) -> Result<()> {
-        self.0.push(message);
+    async fn store_short_term(&self, message: Message) -> Result<()> {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).push(message);
         Ok(())
     }
     async fn search_short_term(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
-        let found = self.0.iter().filter(|m| m.content.contains(query));
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let found = guard.iter().filter(|m| m.content.contains(query));
         Ok(found.take(limit).cloned().collect())
     }
     async fn get_short_term(&self) -> Result<Vec<Message>> {
-        Ok(self.0.clone())
+        Ok(self.0.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
-    async fn clear_short_term(&mut self) -> Result<()> {
-        self.0.clear();
+    async fn clear_short_term(&self) -> Result<()> {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(())
     }
     // Override `store_turn` with a transaction if storing can fail halfway.

@@ -12,7 +12,7 @@
 //!
 //! # async fn demo() -> praisonai::Result<()> {
 //! // Starts empty if the session does not exist yet.
-//! let mut session = Session::load("my-session-123")?;
+//! let mut session = Session::load("my-session-123").await?;
 //! let mut memory = Memory::default_memory();
 //! session.restore_into(&mut memory).await?;
 //!
@@ -20,7 +20,7 @@
 //! agent.chat("What did I say before?").await?;
 //!
 //! // Persist what this run added.
-//! session.sync_history(&agent.history().await?)?;
+//! session.sync_history(&agent.history().await?).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -32,6 +32,7 @@ use crate::error::{Error, Result};
 use crate::llm::{Message, Role, ToolCall};
 use crate::memory::Memory;
 use crate::sync;
+use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -275,40 +276,74 @@ impl SessionData {
 }
 
 /// Session store trait for different storage backends
+#[async_trait]
 pub trait SessionStore: Send + Sync {
     /// Load session data
-    fn load(&self, session_id: &str) -> Result<SessionData>;
+    async fn load(&self, session_id: &str) -> Result<SessionData>;
 
     /// Save session data
-    fn save(&self, session: &SessionData) -> Result<()>;
+    async fn save(&self, session: &SessionData) -> Result<()>;
 
     /// Check if session exists
-    fn exists(&self, session_id: &str) -> bool;
+    async fn exists(&self, session_id: &str) -> bool;
 
     /// Delete a session
-    fn delete(&self, session_id: &str) -> Result<()>;
+    async fn delete(&self, session_id: &str) -> Result<()>;
 
     /// List all sessions
-    fn list(&self, limit: usize) -> Result<Vec<SessionInfo>>;
+    async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>>;
 
     /// Apply `change` to the stored session, or to a new one, and return the
     /// result.
     ///
     /// The default loads, changes and saves. Stores with concurrent writers
     /// should override it to do so under one lock, so that no update is lost.
-    fn update(
+    async fn update(
         &self,
         session_id: &str,
-        change: &mut dyn FnMut(&mut SessionData),
+        change: Box<dyn FnOnce(&mut SessionData) + Send>,
     ) -> Result<SessionData> {
-        let mut session = if self.exists(session_id) {
-            self.load(session_id)?
+        let mut session = if self.exists(session_id).await {
+            self.load(session_id).await?
         } else {
             SessionData::new(session_id)
         };
         change(&mut session);
-        self.save(&session)?;
+        self.save(&session).await?;
         Ok(session)
+    }
+}
+
+/// A shared session store is a session store, so one `Arc<dyn SessionStore>` can
+/// be passed anywhere a `SessionStore` is accepted.
+#[async_trait]
+impl<T: SessionStore + ?Sized> SessionStore for Arc<T> {
+    async fn load(&self, session_id: &str) -> Result<SessionData> {
+        (**self).load(session_id).await
+    }
+
+    async fn save(&self, session: &SessionData) -> Result<()> {
+        (**self).save(session).await
+    }
+
+    async fn exists(&self, session_id: &str) -> bool {
+        (**self).exists(session_id).await
+    }
+
+    async fn delete(&self, session_id: &str) -> Result<()> {
+        (**self).delete(session_id).await
+    }
+
+    async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+        (**self).list(limit).await
+    }
+
+    async fn update(
+        &self,
+        session_id: &str,
+        change: Box<dyn FnOnce(&mut SessionData) + Send>,
+    ) -> Result<SessionData> {
+        (**self).update(session_id, change).await
     }
 }
 
@@ -475,6 +510,27 @@ impl FileSessionStore {
         self
     }
 
+    fn snapshot(&self) -> Self {
+        Self {
+            session_dir: self.session_dir.clone(),
+            max_messages: self.max_messages,
+        }
+    }
+
+    async fn run_blocking<F, T>(f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(f)
+                .await
+                .map_err(|e| Error::memory(format!("session storage task failed: {e}")))?
+        } else {
+            f()
+        }
+    }
+
     fn path(&self, stem: &str) -> PathBuf {
         self.session_dir.join(format!("{stem}.json"))
     }
@@ -548,102 +604,134 @@ impl Default for FileSessionStore {
     }
 }
 
+#[async_trait]
 impl SessionStore for FileSessionStore {
-    fn load(&self, session_id: &str) -> Result<SessionData> {
-        Ok(self
-            .find(session_id)?
-            .map_or_else(|| SessionData::new(session_id), |(_, data)| data))
-    }
-
-    fn save(&self, session: &SessionData) -> Result<()> {
-        self.update(&session.session_id, &mut |stored| {
-            stored.clone_from(session)
+    async fn load(&self, session_id: &str) -> Result<SessionData> {
+        let store = self.snapshot();
+        let session_id = session_id.to_string();
+        Self::run_blocking(move || {
+            Ok(store
+                .find(&session_id)?
+                .map_or_else(|| SessionData::new(&session_id), |(_, data)| data))
         })
-        .map(drop)
+        .await
     }
 
-    fn exists(&self, session_id: &str) -> bool {
+    async fn save(&self, session: &SessionData) -> Result<()> {
+        let session = session.clone();
+        let session_id = session.session_id.clone();
+        self.update(&session_id, Box::new(move |stored| *stored = session))
+            .await
+            .map(drop)
+    }
+
+    async fn exists(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let store = self.snapshot();
+        let session_id = session_id.to_string();
         // A file that cannot be read is still there.
-        !session_id.is_empty() && !matches!(self.find(session_id), Ok(None))
+        let check = move || !matches!(store.find(&session_id), Ok(None));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(check).await.unwrap_or(false)
+        } else {
+            check()
+        }
     }
 
-    fn delete(&self, session_id: &str) -> Result<()> {
+    async fn delete(&self, session_id: &str) -> Result<()> {
         if session_id.is_empty() {
             return Err(Error::config("session id must not be empty"));
         }
-        let _guard = lock_session(session_id);
-        let remove = |path: &Path| {
-            fs::remove_file(path).map_err(|e| {
-                Error::from(e)
-                    .with_context(format!("cannot delete session file {}", path.display()))
-            })
-        };
-        // Deleting is how to get rid of a damaged file.
-        if self.find(session_id).is_err() {
-            remove(&self.path(&file_stem(session_id)))?;
-        }
-        // A copy under the old name may be left, and would be read next.
-        while let Some((path, _)) = self.find(session_id)? {
-            remove(&path)?;
-        }
-        Ok(())
+        let store = self.snapshot();
+        let session_id = session_id.to_string();
+        Self::run_blocking(move || {
+            let _guard = lock_session(&session_id);
+            let remove = |path: &Path| {
+                fs::remove_file(path).map_err(|e| {
+                    Error::from(e)
+                        .with_context(format!("cannot delete session file {}", path.display()))
+                })
+            };
+            // Deleting is how to get rid of a damaged file.
+            if store.find(&session_id).is_err() {
+                remove(&store.path(&file_stem(&session_id)))?;
+            }
+            // A copy under the old name may be left, and would be read next.
+            while let Some((path, _)) = store.find(&session_id)? {
+                remove(&path)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
-    fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
-        let entries = match fs::read_dir(&self.session_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Error::from(e).with_context("cannot read session directory")),
-        };
-        let mut sessions = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                match Self::read(&path) {
-                    Ok(Some(data)) => sessions.push(SessionInfo::from(&data)),
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("session not listed: {e}"),
+    async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+        let store = self.snapshot();
+        Self::run_blocking(move || {
+            let entries = match fs::read_dir(&store.session_dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(Error::from(e).with_context("cannot read session directory")),
+            };
+            let mut sessions = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    match Self::read(&path) {
+                        Ok(Some(data)) => sessions.push(SessionInfo::from(&data)),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("session not listed: {e}"),
+                    }
                 }
             }
-        }
-        Ok(newest_first(sessions, limit))
+            Ok(newest_first(sessions, limit))
+        })
+        .await
     }
 
-    fn update(
+    async fn update(
         &self,
         session_id: &str,
-        change: &mut dyn FnMut(&mut SessionData),
+        change: Box<dyn FnOnce(&mut SessionData) + Send>,
     ) -> Result<SessionData> {
-        let _guard = lock_session(session_id);
-        let path = self.path(&file_stem(session_id));
-        let (found_at, mut session) = match self.find(session_id)? {
-            Some((found_at, data)) => (Some(found_at), data),
-            None => (None, SessionData::new(session_id)),
-        };
+        let store = self.snapshot();
+        let session_id = session_id.to_string();
+        Self::run_blocking(move || {
+            let _guard = lock_session(&session_id);
+            let path = store.path(&file_stem(&session_id));
+            let (found_at, mut session) = match store.find(&session_id)? {
+                Some((found_at, data)) => (Some(found_at), data),
+                None => (None, SessionData::new(&session_id)),
+            };
 
-        change(&mut session);
-        session.session_id = session_id.to_string();
-        session.keep_newest(self.max_messages);
+            change(&mut session);
+            session.session_id = session_id.clone();
+            session.keep_newest(store.max_messages);
 
-        let json = serde_json::to_vec_pretty(&session)?;
-        if found_at.as_ref() != Some(&path) {
-            self.make_room(session_id, &path)?;
-        }
-        write_private_atomic(&path, &json).map_err(|e| {
-            Error::from(e).with_context(format!("cannot write session file {}", path.display()))
-        })?;
-        if let Some(old_path) = found_at.filter(|found| *found != path) {
-            // Now stored under its own name. A leftover copy is never read
-            // again, so failing to remove it is not an error. Another process can
-            // have moved it and given its name to the session it belongs to.
-            let ours = matches!(Self::read(&old_path), Ok(Some(d)) if d.session_id == session_id);
-            if !ours {
-                tracing::warn!("{} is no longer this session's", old_path.display());
-            } else if let Err(e) = fs::remove_file(&old_path) {
-                tracing::warn!("old session file {} remains: {e}", old_path.display());
+            let json = serde_json::to_vec_pretty(&session)?;
+            if found_at.as_ref() != Some(&path) {
+                store.make_room(&session_id, &path)?;
             }
-        }
-        Ok(session)
+            write_private_atomic(&path, &json).map_err(|e| {
+                Error::from(e).with_context(format!("cannot write session file {}", path.display()))
+            })?;
+            if let Some(old_path) = found_at.filter(|found| *found != path) {
+                // Now stored under its own name. A leftover copy is never read
+                // again, so failing to remove it is not an error. Another process can
+                // have moved it and given its name to the session it belongs to.
+                let ours =
+                    matches!(Self::read(&old_path), Ok(Some(d)) if d.session_id == session_id);
+                if !ours {
+                    tracing::warn!("{} is no longer this session's", old_path.display());
+                } else if let Err(e) = fs::remove_file(&old_path) {
+                    tracing::warn!("old session file {} remains: {e}", old_path.display());
+                }
+            }
+            Ok(session)
+        })
+        .await
     }
 }
 
@@ -674,8 +762,9 @@ impl Default for InMemorySessionStore {
     }
 }
 
+#[async_trait]
 impl SessionStore for InMemorySessionStore {
-    fn load(&self, session_id: &str) -> Result<SessionData> {
+    async fn load(&self, session_id: &str) -> Result<SessionData> {
         Ok(self
             .read()
             .get(session_id)
@@ -683,30 +772,30 @@ impl SessionStore for InMemorySessionStore {
             .unwrap_or_else(|| SessionData::new(session_id)))
     }
 
-    fn save(&self, session: &SessionData) -> Result<()> {
+    async fn save(&self, session: &SessionData) -> Result<()> {
         self.write()
             .insert(session.session_id.clone(), session.clone());
         Ok(())
     }
 
-    fn exists(&self, session_id: &str) -> bool {
+    async fn exists(&self, session_id: &str) -> bool {
         self.read().contains_key(session_id)
     }
 
-    fn delete(&self, session_id: &str) -> Result<()> {
+    async fn delete(&self, session_id: &str) -> Result<()> {
         self.write().remove(session_id);
         Ok(())
     }
 
-    fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+    async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
         let infos = self.read().values().map(SessionInfo::from).collect();
         Ok(newest_first(infos, limit))
     }
 
-    fn update(
+    async fn update(
         &self,
         session_id: &str,
-        change: &mut dyn FnMut(&mut SessionData),
+        change: Box<dyn FnOnce(&mut SessionData) + Send>,
     ) -> Result<SessionData> {
         let mut sessions = self.write();
         let session = sessions
@@ -736,32 +825,40 @@ impl Session {
     /// Continues the stored session if there is one. If it cannot be read,
     /// this handle starts empty and every change returns the error, so the
     /// stored file is not lost. Use [`Session::load`] to get the error here.
-    pub fn new(session_id: impl Into<String>) -> Self {
-        Self::with_store(session_id, Arc::new(FileSessionStore::new()))
+    pub async fn new(session_id: impl Into<String>) -> Self {
+        Self::with_store(session_id, Arc::new(FileSessionStore::new())).await
     }
 
     /// Create with custom store. Handles errors like [`Session::new`].
-    pub fn with_store(session_id: impl Into<String>, store: Arc<dyn SessionStore>) -> Self {
+    pub async fn with_store(session_id: impl Into<String>, store: Arc<dyn SessionStore>) -> Self {
         let session_id = session_id.into();
-        let data = store.load(&session_id).unwrap_or_else(|e| {
-            if store.exists(&session_id) {
-                tracing::warn!("session '{session_id}' cannot be read and will not be saved: {e}");
+        let data = match store.load(&session_id).await {
+            Ok(data) => data,
+            Err(e) => {
+                if store.exists(&session_id).await {
+                    tracing::warn!(
+                        "session '{session_id}' cannot be read and will not be saved: {e}"
+                    );
+                }
+                SessionData::new(&session_id)
             }
-            SessionData::new(&session_id)
-        });
+        };
         Self::from_parts(session_id, data, store)
     }
 
     /// Load a session from the default file store. It is empty if it was never
     /// saved, and an error if it is stored but cannot be read.
-    pub fn load(session_id: impl Into<String>) -> Result<Self> {
-        Self::load_from(session_id, Arc::new(FileSessionStore::new()))
+    pub async fn load(session_id: impl Into<String>) -> Result<Self> {
+        Self::load_from(session_id, Arc::new(FileSessionStore::new())).await
     }
 
     /// [`Session::load`] with a custom store
-    pub fn load_from(session_id: impl Into<String>, store: Arc<dyn SessionStore>) -> Result<Self> {
+    pub async fn load_from(
+        session_id: impl Into<String>,
+        store: Arc<dyn SessionStore>,
+    ) -> Result<Self> {
         let session_id = session_id.into();
-        let data = store.load(&session_id)?;
+        let data = store.load(&session_id).await?;
         Ok(Self::from_parts(session_id, data, store))
     }
 
@@ -774,13 +871,21 @@ impl Session {
         }
     }
 
-    fn update(&mut self, mut change: impl FnMut(&mut SessionData)) -> Result<()> {
-        self.data = self.store.update(&self.session_id, &mut change)?;
+    async fn update(&mut self, change: impl FnOnce(&mut SessionData) + Send + 'static) -> Result<()> {
+        self.data = self
+            .store
+            .update(&self.session_id, Box::new(change))
+            .await?;
         Ok(())
     }
 
-    fn append(&mut self, messages: Vec<SessionMessage>) -> Result<()> {
-        self.update(|data| messages.iter().cloned().for_each(|m| data.add_message(m)))
+    async fn append(&mut self, messages: Vec<SessionMessage>) -> Result<()> {
+        self.update(move |data| {
+            for message in messages {
+                data.add_message(message);
+            }
+        })
+        .await
     }
 
     /// Replace the memory's conversation with this session's.
@@ -811,11 +916,12 @@ impl Session {
     /// so small that a repeated turn leaves it looking exactly as before, that
     /// turn is not noticed: keep room for more than one turn
     /// ([`MemoryConfig::max_messages`](crate::MemoryConfig::max_messages)).
-    pub fn sync_history(&mut self, history: &[Message]) -> Result<()> {
+    pub async fn sync_history(&mut self, history: &[Message]) -> Result<()> {
         let keys = history_keys(history);
         let new = new_since(&self.synced, &keys, history);
         if !new.is_empty() {
-            self.append(new.into_iter().map(SessionMessage::from).collect())?;
+            self.append(new.into_iter().map(SessionMessage::from).collect())
+                .await?;
         }
         self.synced = keys;
         Ok(())
@@ -827,23 +933,23 @@ impl Session {
     }
 
     /// Add a user message
-    pub fn add_user_message(&mut self, content: impl Into<String>) -> Result<()> {
-        self.append(vec![SessionMessage::user(content)])
+    pub async fn add_user_message(&mut self, content: impl Into<String>) -> Result<()> {
+        self.append(vec![SessionMessage::user(content)]).await
     }
 
     /// Add an assistant message
-    pub fn add_assistant_message(&mut self, content: impl Into<String>) -> Result<()> {
-        self.append(vec![SessionMessage::assistant(content)])
+    pub async fn add_assistant_message(&mut self, content: impl Into<String>) -> Result<()> {
+        self.append(vec![SessionMessage::assistant(content)]).await
     }
 
     /// Add a message with role
-    pub fn add_message(&mut self, role: &str, content: impl Into<String>) -> Result<()> {
-        self.append(vec![SessionMessage::new(role, content)])
+    pub async fn add_message(&mut self, role: &str, content: impl Into<String>) -> Result<()> {
+        self.append(vec![SessionMessage::new(role, content)]).await
     }
 
     /// Add an LLM message, including its tool calls or tool call ID
-    pub fn add_llm_message(&mut self, message: &Message) -> Result<()> {
-        self.append(vec![message.into()])
+    pub async fn add_llm_message(&mut self, message: &Message) -> Result<()> {
+        self.append(vec![message.into()]).await
     }
 
     /// Get chat history as LLM messages
@@ -862,40 +968,40 @@ impl Session {
     }
 
     /// Set agent name
-    pub fn set_agent_name(&mut self, name: impl Into<String>) -> Result<()> {
+    pub async fn set_agent_name(&mut self, name: impl Into<String>) -> Result<()> {
         let name = name.into();
-        self.update(|data| data.agent_name = Some(name.clone()))
+        self.update(move |data| data.agent_name = Some(name)).await
     }
 
     /// Set user ID
-    pub fn set_user_id(&mut self, user_id: impl Into<String>) -> Result<()> {
+    pub async fn set_user_id(&mut self, user_id: impl Into<String>) -> Result<()> {
         let user_id = user_id.into();
-        self.update(|data| data.user_id = Some(user_id.clone()))
+        self.update(move |data| data.user_id = Some(user_id)).await
     }
 
     /// Clear all messages
-    pub fn clear(&mut self) -> Result<()> {
-        self.update(SessionData::clear)
+    pub async fn clear(&mut self) -> Result<()> {
+        self.update(SessionData::clear).await
     }
 
     /// Delete the session
-    pub fn delete(self) -> Result<()> {
-        self.store.delete(&self.session_id)
+    pub async fn delete(self) -> Result<()> {
+        self.store.delete(&self.session_id).await
     }
 
     /// Check if session exists on disk
-    pub fn exists(&self) -> bool {
-        self.store.exists(&self.session_id)
+    pub async fn exists(&self) -> bool {
+        self.store.exists(&self.session_id).await
     }
 
     /// Make sure the session is stored. Changes are saved as they are made,
     /// so this only matters for a session that has none yet.
-    pub fn save(&self) -> Result<()> {
-        if self.store.exists(&self.session_id) {
+    pub async fn save(&self) -> Result<()> {
+        if self.store.exists(&self.session_id).await {
             // Do not overwrite what other handles have added.
-            return self.store.load(&self.session_id).map(drop);
+            return self.store.load(&self.session_id).await.map(drop);
         }
-        self.store.save(&self.data)
+        self.store.save(&self.data).await
     }
 }
 
@@ -962,37 +1068,37 @@ mod tests {
         assert_eq!(history.len(), 2);
     }
 
-    #[test]
-    fn test_in_memory_store() {
+    #[tokio::test]
+    async fn test_in_memory_store() {
         let store = InMemorySessionStore::new();
 
         let mut session = SessionData::new("test");
         session.add_message(SessionMessage::user("Hello"));
 
-        store.save(&session).unwrap();
-        assert!(store.exists("test"));
+        store.save(&session).await.unwrap();
+        assert!(store.exists("test").await);
 
-        let loaded = store.load("test").unwrap();
+        let loaded = store.load("test").await.unwrap();
         assert_eq!(loaded.messages.len(), 1);
 
-        store.delete("test").unwrap();
-        assert!(!store.exists("test"));
+        store.delete("test").await.unwrap();
+        assert!(!store.exists("test").await);
     }
 
-    #[test]
-    fn test_session_api() {
+    #[tokio::test]
+    async fn test_session_api() {
         let store = Arc::new(InMemorySessionStore::new());
-        let mut session = Session::with_store("test-api", store);
+        let mut session = Session::with_store("test-api", store).await;
 
-        session.add_user_message("Hello").unwrap();
-        session.add_assistant_message("Hi!").unwrap();
+        session.add_user_message("Hello").await.unwrap();
+        session.add_assistant_message("Hi!").await.unwrap();
 
         assert_eq!(session.message_count(), 2);
 
         let history = session.get_history(None);
         assert_eq!(history.len(), 2);
 
-        session.clear().unwrap();
+        session.clear().await.unwrap();
         assert_eq!(session.message_count(), 0);
     }
 
@@ -1055,22 +1161,23 @@ mod tests {
         [call, Message::tool("call_1", "2")]
     }
 
-    #[test]
-    fn tool_messages_survive_a_restart() {
+    #[tokio::test]
+    async fn tool_messages_survive_a_restart() {
         let dir = TestDir::new();
-        let mut session = Session::with_store("s", dir.store());
+        let mut session = Session::with_store("s", dir.store()).await;
         for message in tool_exchange() {
-            session.add_llm_message(&message).unwrap();
+            session.add_llm_message(&message).await.unwrap();
         }
 
         let history = Session::load_from("s", dir.store())
+            .await
             .unwrap()
             .get_history(None);
         assert_eq!(history_keys(&history), history_keys(&tool_exchange()));
     }
 
-    #[test]
-    fn old_and_python_files_load_and_keep_unknown_fields() {
+    #[tokio::test]
+    async fn old_and_python_files_load_and_keep_unknown_fields() {
         let dir = TestDir::new();
         dir.put(
             "s.json",
@@ -1079,9 +1186,9 @@ mod tests {
                 "messages":[{"role":"user","content":"hi","timestamp":1.0,"metadata":{}},
                             {"role":"assistant","content":null,"timestamp":2.0}]}"#,
         );
-        let mut session = Session::load_from("s", dir.store()).unwrap();
+        let mut session = Session::load_from("s", dir.store()).await.unwrap();
         assert_eq!(session.messages()[1].content, "");
-        session.add_user_message("more").unwrap();
+        session.add_user_message("more").await.unwrap();
 
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.0.join("s.json")).unwrap()).unwrap();
@@ -1092,8 +1199,8 @@ mod tests {
 
     /// Python tells messages apart by their timestamps, so a file that passes
     /// through here keeps every digit. Needs serde_json's `float_roundtrip`.
-    #[test]
-    fn numbers_written_by_python_keep_their_last_digit() {
+    #[tokio::test]
+    async fn numbers_written_by_python_keep_their_last_digit() {
         let dir = TestDir::new();
         let time = "1778931478.3817239";
         dir.put(
@@ -1103,37 +1210,39 @@ mod tests {
                     "messages":[{{"role":"user","content":"hi","timestamp":{time}}}]}}"#
             ),
         );
-        let mut session = Session::load_from("s", dir.store()).unwrap();
-        session.add_user_message("more").unwrap();
+        let mut session = Session::load_from("s", dir.store()).await.unwrap();
+        session.add_user_message("more").await.unwrap();
 
         let saved = fs::read_to_string(dir.0.join("s.json")).unwrap();
         assert_eq!(saved.matches(time).count(), 2, "{saved}");
     }
 
-    #[test]
-    fn a_damaged_file_is_never_overwritten() {
+    #[tokio::test]
+    async fn a_damaged_file_is_never_overwritten() {
         let dir = TestDir::new();
         let path = dir.put("s.json", r#"{"session_id":"s","messages":[{"role":"us"#);
         let before = fs::read(&path).unwrap();
 
-        assert!(Session::load_from("s", dir.store()).is_err());
-        let mut session = Session::with_store("s", dir.store());
-        assert!(session.add_user_message("hi").is_err());
+        assert!(Session::load_from("s", dir.store()).await.is_err());
+        let mut session = Session::with_store("s", dir.store()).await;
+        assert!(session.add_user_message("hi").await.is_err());
         assert_eq!(session.message_count(), 0);
-        assert!(session.save().is_err());
-        assert!(session.clear().is_err());
-        assert!(dir.store().save(&SessionData::new("s")).is_err());
+        assert!(session.save().await.is_err());
+        assert!(session.clear().await.is_err());
+        assert!(dir.store().save(&SessionData::new("s")).await.is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // Deleting it is the way to start again.
-        session.delete().unwrap();
+        session.delete().await.unwrap();
         Session::with_store("s", dir.store())
+            .await
             .add_user_message("hi")
+            .await
             .unwrap();
     }
 
-    #[test]
-    fn ids_never_leave_the_directory_or_share_a_file() {
+    #[tokio::test]
+    async fn ids_never_leave_the_directory_or_share_a_file() {
         let dir = TestDir::new();
         let long = "x".repeat(5_000);
         let ids = [
@@ -1150,12 +1259,12 @@ mod tests {
             &long,
         ];
         for id in ids {
-            let mut session = Session::with_store(id, dir.store());
-            assert!(!session.exists(), "{id}");
-            session.add_user_message(id).unwrap();
+            let mut session = Session::with_store(id, dir.store()).await;
+            assert!(!session.exists().await, "{id}");
+            session.add_user_message(id).await.unwrap();
         }
         for id in ids {
-            let session = Session::load_from(id, dir.store()).unwrap();
+            let session = Session::load_from(id, dir.store()).await.unwrap();
             assert_eq!(session.message_count(), 1, "{id}");
             assert_eq!(session.messages()[0].content, id);
         }
@@ -1163,7 +1272,9 @@ mod tests {
         let is_device = |name: &String| name.eq_ignore_ascii_case("nul.json");
         assert_ne!(dir.names().iter().any(is_device), cfg!(windows));
         assert!(Session::with_store("", dir.store())
+            .await
             .add_user_message("x")
+            .await
             .is_err());
     }
 
@@ -1179,38 +1290,40 @@ mod tests {
         assert!(is_device_name("COM1") && !is_device_name("COM10"));
     }
 
-    #[test]
-    fn long_ids_in_any_script_can_be_stored() {
+    #[tokio::test]
+    async fn long_ids_in_any_script_can_be_stored() {
         let dir = TestDir::new();
         // One, two, three and four bytes per character.
         for letter in ["a", "é", "語", "𠀀"] {
             let id = letter.repeat(300);
             Session::with_store(&id, dir.store())
+                .await
                 .add_user_message(letter)
+                .await
                 .unwrap();
-            let stored = dir.store().load(&id).unwrap();
+            let stored = dir.store().load(&id).await.unwrap();
             assert_eq!(stored.messages[0].content, letter);
         }
         // 64 characters, as in the Python SDK, wherever that fits.
         assert_eq!(file_stem(&"語".repeat(300)).chars().count(), 64 + 17);
     }
 
-    #[test]
-    fn a_deleted_session_does_not_come_back_from_its_old_file() {
+    #[tokio::test]
+    async fn a_deleted_session_does_not_come_back_from_its_old_file() {
         let dir = TestDir::new();
         dir.put("a_b.json", &file_json("a/b", "old"));
         dir.put("a_b~c14cddc033f64b9d.json", &file_json("a/b", "new"));
-        dir.store().delete("a/b").unwrap();
-        assert!(!dir.store().exists("a/b"));
+        dir.store().delete("a/b").await.unwrap();
+        assert!(!dir.store().exists("a/b").await);
 
         // Another session's file is left alone.
         dir.put("a_b.json", &file_json("a_b", "other"));
-        dir.store().delete("a/b").unwrap();
-        assert!(dir.store().exists("a_b"));
+        dir.store().delete("a/b").await.unwrap();
+        assert!(dir.store().exists("a_b").await);
     }
 
-    #[test]
-    fn the_python_summary_position_moves_with_the_messages() {
+    #[tokio::test]
+    async fn the_python_summary_position_moves_with_the_messages() {
         let dir = TestDir::new();
         let store = FileSessionStore::with_dir(&dir.0).max_messages(2);
         let mut data = SessionData::new("s");
@@ -1219,8 +1332,8 @@ mod tests {
         }
         let checkpoint = serde_json::json!({"summary": "1-4", "message_index": 4});
         data.extra.insert(LAST_COMPACTION.into(), checkpoint);
-        store.save(&data).unwrap();
-        let stored = store.load("s").unwrap();
+        store.save(&data).await.unwrap();
+        let stored = store.load("s").await.unwrap();
         assert_eq!(stored.messages.len(), 2);
         let checkpoint = serde_json::json!({"summary": "1-4", "message_index": 1});
         assert_eq!(stored.extra[LAST_COMPACTION], checkpoint);
@@ -1229,38 +1342,56 @@ mod tests {
         assert!(!data.extra.contains_key(LAST_COMPACTION));
     }
 
-    #[test]
-    fn files_under_the_old_name_go_to_their_owner() {
+    #[tokio::test]
+    async fn files_under_the_old_name_go_to_their_owner() {
         let dir = TestDir::new();
         dir.put("a_b.json", &file_json("a/b", "old"));
 
         // Another id with the same old name does not see it ...
-        assert_eq!(dir.store().load("a_b").unwrap().messages.len(), 0);
+        assert_eq!(dir.store().load("a_b").await.unwrap().messages.len(), 0);
         // ... and does not destroy it by saving.
         Session::with_store("a_b", dir.store())
+            .await
             .add_user_message("mine")
+            .await
             .unwrap();
-        assert_eq!(dir.store().load("a/b").unwrap().messages[0].content, "old");
-        assert_eq!(dir.store().load("a_b").unwrap().messages[0].content, "mine");
+        assert_eq!(
+            dir.store().load("a/b").await.unwrap().messages[0].content,
+            "old"
+        );
+        assert_eq!(
+            dir.store().load("a_b").await.unwrap().messages[0].content,
+            "mine"
+        );
 
         // The owner itself moves to the new name when it saves.
         dir.put("c_d.json", &file_json("c/d", "old"));
         Session::with_store("c/d", dir.store())
+            .await
             .add_user_message("new")
+            .await
             .unwrap();
-        assert_eq!(dir.store().load("c/d").unwrap().messages.len(), 2);
+        assert_eq!(dir.store().load("c/d").await.unwrap().messages.len(), 2);
         assert!(!dir.0.join("c_d.json").exists());
 
         // Unless another process gave the old name to its owner meanwhile.
         dir.put("e_f.json", &file_json("e/f", "old"));
+        let e_f_path = dir.0.join("e_f.json");
         dir.store()
-            .update("e/f", &mut |_| {
-                dir.put("e_f.json", &file_json("e_f", "theirs"));
-            })
+            .update(
+                "e/f",
+                Box::new(move |_| {
+                    fs::write(&e_f_path, file_json("e_f", "theirs")).unwrap();
+                }),
+            )
+            .await
             .unwrap();
-        let theirs = dir.store().load("e_f").unwrap();
+        let theirs = dir.store().load("e_f").await.unwrap();
         assert_eq!(theirs.messages[0].content, "theirs");
-        assert_eq!(dir.store().load("e/f").unwrap().messages[0].content, "old");
+        assert_eq!(
+            dir.store().load("e/f").await.unwrap().messages[0].content,
+            "old"
+        );
     }
 
     #[test]
@@ -1272,41 +1403,48 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn files_are_private() {
+    #[tokio::test]
+    async fn files_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TestDir::new();
         Session::with_store("s", dir.store())
+            .await
             .add_user_message("secret")
+            .await
             .unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.0), 0o700);
         assert_eq!(mode(&dir.0.join("s.json")), 0o600);
     }
 
-    #[test]
-    fn concurrent_writers_lose_nothing() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writers_lose_nothing() {
         let dir = TestDir::new();
         let stores: [Arc<dyn SessionStore>; 2] =
             [dir.store(), Arc::new(InMemorySessionStore::new())];
         for store in stores {
-            std::thread::scope(|scope| {
-                for writer in 0..8 {
-                    // A file store of its own each, as `Session::new` creates.
-                    let mut session = Session::with_store("s", store.clone());
-                    scope.spawn(move || {
-                        for i in 0..10 {
-                            session.add_user_message(format!("{writer}-{i}")).unwrap();
-                        }
-                    });
-                }
-            });
-            assert_eq!(store.load("s").unwrap().messages.len(), 80);
+            let mut set = tokio::task::JoinSet::new();
+            for writer in 0..8 {
+                let store = store.clone();
+                set.spawn(async move {
+                    let mut session = Session::with_store("s", store).await;
+                    for i in 0..10 {
+                        session
+                            .add_user_message(format!("{writer}-{i}"))
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                res.unwrap();
+            }
+            assert_eq!(store.load("s").await.unwrap().messages.len(), 80);
         }
     }
 
-    #[test]
-    fn trimming_does_not_split_a_tool_exchange() {
+    #[tokio::test]
+    async fn trimming_does_not_split_a_tool_exchange() {
         let mut data = SessionData::new("s");
         data.add_message(SessionMessage::user("add"));
         for message in &tool_exchange() {
@@ -1322,12 +1460,12 @@ mod tests {
         data.messages.pop();
         let dir = TestDir::new();
         let store = FileSessionStore::with_dir(&dir.0).max_messages(1);
-        store.save(&data).unwrap();
-        assert_eq!(store.load("s").unwrap().messages.len(), 2);
+        store.save(&data).await.unwrap();
+        assert_eq!(store.load("s").await.unwrap().messages.len(), 2);
     }
 
-    #[test]
-    fn trimming_with_odd_limit_starts_on_a_user_turn() {
+    #[tokio::test]
+    async fn trimming_with_odd_limit_starts_on_a_user_turn() {
         let mut data = SessionData::new("s");
         for i in 1..=3 {
             data.add_message(SessionMessage::user(format!("q{i}")));
@@ -1348,8 +1486,8 @@ mod tests {
         // Saving through FileSessionStore also trims to a user boundary.
         let dir = TestDir::new();
         let store = FileSessionStore::with_dir(&dir.0).max_messages(3);
-        store.save(&data).unwrap();
-        let loaded = store.load("s").unwrap();
+        store.save(&data).await.unwrap();
+        let loaded = store.load("s").await.unwrap();
         assert_eq!(loaded.messages.len(), 2);
         assert_eq!(loaded.messages[0].role, "user");
         assert_eq!(loaded.messages[0].content, "q3");
@@ -1383,7 +1521,7 @@ mod tests {
         use crate::llm::MockLlmProvider;
         let dir = TestDir::new();
         for (run, expected) in [(1, 2), (2, 4)] {
-            let mut session = Session::load_from("s", dir.store()).unwrap();
+            let mut session = Session::load_from("s", dir.store()).await.unwrap();
             let mut memory = Memory::default_memory();
             session.restore_into(&mut memory).await.unwrap();
             let llm = Arc::new(MockLlmProvider::new());
@@ -1397,10 +1535,12 @@ mod tests {
 
             session
                 .sync_history(&agent.history().await.unwrap())
+                .await
                 .unwrap();
             // Nothing new, nothing added.
             session
                 .sync_history(&agent.history().await.unwrap())
+                .await
                 .unwrap();
             assert_eq!(session.message_count(), expected);
         }
@@ -1408,9 +1548,9 @@ mod tests {
 
     #[tokio::test]
     async fn restore_leaves_out_an_interrupted_tool_call() {
-        let mut session = Session::with_store("s", Arc::new(InMemorySessionStore::new()));
-        session.add_user_message("add").unwrap();
-        session.add_llm_message(&tool_exchange()[0]).unwrap();
+        let mut session = Session::with_store("s", Arc::new(InMemorySessionStore::new())).await;
+        session.add_user_message("add").await.unwrap();
+        session.add_llm_message(&tool_exchange()[0]).await.unwrap();
 
         let mut memory = Memory::default_memory();
         memory.store(Message::user("from before")).await.unwrap();
@@ -1429,15 +1569,17 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn sync_adds_only_new_messages_after_memory_trimmed() {
-        let mut session = Session::with_store("s", Arc::new(InMemorySessionStore::new()));
+    #[tokio::test]
+    async fn sync_adds_only_new_messages_after_memory_trimmed() {
+        let mut session = Session::with_store("s", Arc::new(InMemorySessionStore::new())).await;
         let m = |role: &str, text: &str| SessionMessage::new(role, text).to_message();
         session
             .sync_history(&[m("system", "x"), m("user", "1"), m("user", "2")])
+            .await
             .unwrap();
         session
             .sync_history(&[m("system", "x"), m("user", "2"), m("user", "3")])
+            .await
             .unwrap();
         let contents: Vec<_> = session
             .messages()
