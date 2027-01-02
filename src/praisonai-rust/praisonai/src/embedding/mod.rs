@@ -37,6 +37,13 @@ pub trait EmbeddingProvider: Send + Sync {
     async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 }
 
+#[async_trait]
+impl<T: EmbeddingProvider + ?Sized> EmbeddingProvider for std::sync::Arc<T> {
+    async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        (**self).embed_texts(texts).await
+    }
+}
+
 /// Configuration for embedding generation.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EmbeddingConfig {

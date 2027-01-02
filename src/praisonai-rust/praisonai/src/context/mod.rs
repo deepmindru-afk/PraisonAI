@@ -35,6 +35,7 @@ use std::collections::HashMap;
 /// Strategy for optimizing context when it exceeds limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OptimizerStrategy {
     /// Drop the oldest messages, one at a time
     Truncate,
@@ -218,6 +219,7 @@ const DEFAULT_RATIOS: [f64; 3] = [0.1, 0.6, 0.1];
 /// Configuration for context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct ContextConfig {
     /// Model name for token limits
     pub model: String,

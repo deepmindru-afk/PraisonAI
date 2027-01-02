@@ -1206,6 +1206,7 @@ mod tests {
                 prompt_tokens: 30,
                 completion_tokens: 30,
                 total_tokens: 0, // tests fallback sum prompt + completion = 60
+                ..Default::default()
             }),
         );
         let backup = UsageMock::new("backup", None);
@@ -1428,6 +1429,7 @@ mod tests {
                     prompt_tokens: total,
                     completion_tokens: 0,
                     total_tokens: total,
+                    ..Default::default()
                 }),
                 finish_reason: Some("stop".into()),
                 ..Default::default()
@@ -1510,6 +1512,7 @@ mod tests {
                 prompt_tokens: 40,
                 completion_tokens: 20,
                 total_tokens: 60,
+                ..Default::default()
             }),
         );
         let backup = UsageMock::new("backup", None);
@@ -1553,6 +1556,7 @@ mod tests {
                 prompt_tokens: 40,
                 completion_tokens: 20,
                 total_tokens: 60,
+                ..Default::default()
             }),
         );
         let backup = UsageMock::new("backup", None);

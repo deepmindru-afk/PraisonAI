@@ -618,13 +618,10 @@ impl LlmProvider for MyProvider {
         _tools: Option<&[ToolDefinition]>,
     ) -> Result<LlmResponse> {
         // Call the API here. Return `LlmFailure` for failures, so that callers can react.
-        Ok(LlmResponse {
-            content: format!("{} messages received", messages.len()),
-            tool_calls: Vec::new(),
-            finish_reason: Some("stop".to_string()),
-            usage: None,
-            ..Default::default()
-        })
+        Ok(
+            LlmResponse::text(format!("{} messages received", messages.len()))
+                .with_finish_reason("stop"),
+        )
     }
     async fn chat_stream(
         &self,

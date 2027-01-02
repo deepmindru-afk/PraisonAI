@@ -115,11 +115,11 @@ pub async fn run(config: LlmConfig) -> usize {
         println!("{word} {name}: {seen}");
     };
     let with = |change: fn(LlmConfig) -> LlmConfig| change(config.clone());
-    let tools = [ToolDefinition {
-        name: "weather".into(),
-        description: "The current temperature in a city".into(),
-        parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
-    }];
+    let tools = [ToolDefinition::new(
+        "weather",
+        "The current temperature in a city",
+        json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )];
     let schema = json!({"type": "object", "properties": {"country": {"type": "string"}},
                         "required": ["country"], "additionalProperties": false});
     let place = OutputSchema::new("place", schema);

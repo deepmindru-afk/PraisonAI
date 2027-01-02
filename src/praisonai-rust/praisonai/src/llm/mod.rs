@@ -90,6 +90,7 @@ impl std::fmt::Display for Role {
 /// Its JSON is that of Chat Completions. `content` is a list of parts when there
 /// are images, and a plain text otherwise.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Message {
     /// The role of the message sender
     pub role: Role,
@@ -177,6 +178,7 @@ pub(crate) fn forget_context<'a>(calls: impl IntoIterator<Item = &'a mut ToolCal
 
 /// Function details within a tool call
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCallFunction {
     /// The tool/function name
     pub name: String,
@@ -184,8 +186,19 @@ pub struct ToolCallFunction {
     pub arguments: String,
 }
 
+impl ToolCallFunction {
+    /// Create a new tool call function payload
+    pub fn new(name: impl Into<String>, arguments: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+}
+
 /// A tool call made by the LLM
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCall {
     /// Unique ID for this tool call
     pub id: String,
@@ -231,8 +244,10 @@ impl ToolCall {
 
 /// LLM response
 ///
-/// Build it with `..Default::default()`, so that new fields do not break you.
+/// Construct with [`LlmResponse::text`] or [`LlmResponse::default`] and its
+/// builder methods so that new fields do not break callers.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct LlmResponse {
     /// The response content
     pub content: String,
@@ -247,8 +262,43 @@ pub struct LlmResponse {
     pub reasoning_content: Option<String>,
 }
 
+impl LlmResponse {
+    /// Create a text response with no tool calls.
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Attach tool calls to this response.
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    /// Set the finish reason (e.g. `"stop"`, `"tool_calls"`, `"length"`).
+    pub fn with_finish_reason(mut self, finish_reason: impl Into<String>) -> Self {
+        self.finish_reason = Some(finish_reason.into());
+        self
+    }
+
+    /// Attach token usage statistics to this response.
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// Attach reasoning content to this response.
+    pub fn with_reasoning_content(mut self, reasoning_content: impl Into<String>) -> Self {
+        self.reasoning_content = Some(reasoning_content.into());
+        self
+    }
+}
+
 /// Token usage statistics
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Usage {
     /// Prompt tokens
     pub prompt_tokens: u32,
@@ -256,6 +306,53 @@ pub struct Usage {
     pub completion_tokens: u32,
     /// Total tokens
     pub total_tokens: u32,
+    /// Prompt tokens served from provider prompt cache (when reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+    /// Prompt tokens written into provider prompt cache (e.g. Anthropic `cache_creation_input_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u32>,
+    /// Reasoning / thinking output tokens (when reported, e.g. OpenAI `reasoning_tokens`, Gemini `thoughtsTokenCount`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
+}
+
+impl Usage {
+    /// Create token usage from prompt and completion counts, computing `total_tokens` with saturation.
+    pub fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cached_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
+
+    /// Override `total_tokens`.
+    pub fn with_total_tokens(mut self, total_tokens: u32) -> Self {
+        self.total_tokens = total_tokens;
+        self
+    }
+
+    /// Set prompt tokens served from provider prompt cache.
+    pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
+        self.cached_tokens = Some(cached_tokens);
+        self
+    }
+
+    /// Set prompt tokens written into provider prompt cache.
+    pub fn with_cache_creation_tokens(mut self, cache_creation_tokens: u32) -> Self {
+        self.cache_creation_tokens = Some(cache_creation_tokens);
+        self
+    }
+
+    /// Set reasoning / thinking output tokens.
+    pub fn with_reasoning_tokens(mut self, reasoning_tokens: u32) -> Self {
+        self.reasoning_tokens = Some(reasoning_tokens);
+        self
+    }
 }
 
 /// Default LLM model name used by `LlmConfig::default()`.
@@ -270,6 +367,7 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 /// `max_tokens` would otherwise mean no limit without anybody noticing.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
@@ -722,6 +820,37 @@ mod tests {
         let msg = Message::user("Hello");
         assert_eq!(msg.role, Role::User);
         assert_eq!(msg.content, "Hello");
+    }
+
+    #[test]
+    fn usage_serde_omits_none_optional_fields_and_reads_legacy_json() {
+        let basic = Usage::new(10, 5);
+        let serialized = serde_json::to_value(&basic).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            })
+        );
+        assert!(serialized.get("cached_tokens").is_none());
+        assert!(serialized.get("cache_creation_tokens").is_none());
+        assert!(serialized.get("reasoning_tokens").is_none());
+
+        let legacy: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, Usage::new(3, 4));
+
+        let rich = Usage::new(100, 50)
+            .with_cached_tokens(80)
+            .with_cache_creation_tokens(20)
+            .with_reasoning_tokens(15);
+        let round_trip: Usage =
+            serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+        assert_eq!(round_trip, rich);
     }
 
     #[test]

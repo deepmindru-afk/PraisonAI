@@ -472,10 +472,14 @@ impl Counts {
     /// `input_tokens` leaves out what was read from or written to the cache.
     /// [`Usage`] has the whole prompt, as OpenAI counts it.
     fn total(&self) -> Option<Usage> {
-        self.input.or(self.output)?;
+        self.input
+            .or(self.output)
+            .or(self.cache_written)
+            .or(self.cache_read)?;
+        let clamp = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
         let sum = |counts: &[Option<u64>]| {
             let sum = (counts.iter().flatten()).fold(0u64, |sum, count| sum.saturating_add(*count));
-            u32::try_from(sum).unwrap_or(u32::MAX)
+            clamp(sum)
         };
         let input = [self.input, self.cache_written, self.cache_read];
         let (prompt_tokens, completion_tokens) = (sum(&input), sum(&[self.output]));
@@ -483,6 +487,9 @@ impl Counts {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cached_tokens: self.cache_read.map(clamp),
+            cache_creation_tokens: self.cache_written.map(clamp),
+            reasoning_tokens: None,
         })
     }
 }
@@ -1062,8 +1069,43 @@ mod tests {
                                "cache_read_input_tokens": 300, "output_tokens": 2});
         let usage = read(body.clone()).unwrap().usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.total_tokens), (325, 327));
+        assert_eq!(usage.cached_tokens, Some(300));
+        assert_eq!(usage.cache_creation_tokens, Some(20));
+        assert_eq!(usage.reasoning_tokens, None);
         body["usage"] = Value::Null;
         assert!(read(body).unwrap().usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_preserves_cache_tokens_across_message_delta() {
+        let wire = [
+            event(json!({"type": "message_start", "message": {
+                "content": [], "stop_reason": null,
+                "usage": {
+                    "input_tokens": 5,
+                    "cache_creation_input_tokens": 40,
+                    "cache_read_input_tokens": 120,
+                    "output_tokens": 1
+                }
+            }})),
+            block(0, text(""), &[json!({"type": "text_delta", "text": "ok"})]),
+            // message_delta only carries output_tokens; cache counts from message_start must survive.
+            end("end_turn"),
+        ]
+        .concat();
+        let server = TestServer::start([Answered::sse([wire])]).await;
+        let (events, failure) = stream(config(&server.base_url)).await;
+        assert_eq!(failure, None);
+        let Some(LlmEvent::Completed(answer)) = events.into_iter().last() else {
+            panic!("no reply");
+        };
+        let usage = answer.usage.expect("usage expected");
+        assert_eq!(usage.prompt_tokens, 165);
+        assert_eq!(usage.completion_tokens, 9);
+        assert_eq!(usage.total_tokens, 174);
+        assert_eq!(usage.cached_tokens, Some(120));
+        assert_eq!(usage.cache_creation_tokens, Some(40));
+        assert_eq!(usage.reasoning_tokens, None);
     }
 
     #[test]

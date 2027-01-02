@@ -32,6 +32,7 @@ pub enum TransportType {
 /// `Debug` leaves out arguments, header values, environment values and the
 /// URL's credentials and query, because all of them can hold secrets.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TransportConfig {
     /// Transport type
     pub transport_type: TransportType,
@@ -295,6 +296,7 @@ fn normalize_host(host: &str) -> String {
 
 /// Configuration for MCP client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MCPConfig {
     /// Server name
     pub name: String,

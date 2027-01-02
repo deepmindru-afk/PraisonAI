@@ -43,6 +43,7 @@ use crate::llm::{LlmProvider, Message};
 
 /// Result of a guardrail validation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GuardrailResult {
     /// Whether the guardrail check passed
     pub success: bool,
@@ -227,6 +228,7 @@ impl std::fmt::Display for GuardrailAction {
 
 /// Configuration for guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GuardrailConfig {
     /// Action to take on failure
     pub on_failure: GuardrailAction,

@@ -866,6 +866,14 @@ pub(crate) fn is_cut(finish_reason: Option<&str>) -> bool {
     )
 }
 
+fn add_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 fn add_usage(total: &mut Option<Usage>, usage: Option<&Usage>) {
     if let Some(usage) = usage {
         let total = total.get_or_insert_with(Usage::default);
@@ -874,6 +882,10 @@ fn add_usage(total: &mut Option<Usage>, usage: Option<&Usage>) {
             .completion_tokens
             .saturating_add(usage.completion_tokens);
         total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+        total.cached_tokens = add_opt(total.cached_tokens, usage.cached_tokens);
+        total.cache_creation_tokens =
+            add_opt(total.cache_creation_tokens, usage.cache_creation_tokens);
+        total.reasoning_tokens = add_opt(total.reasoning_tokens, usage.reasoning_tokens);
     }
 }
 
@@ -999,7 +1011,8 @@ async fn emit_text(events: &Emitter, text: &str) {
 
 #[cfg(test)]
 mod shorten_tests {
-    use super::shortened;
+    use super::{add_usage, shortened};
+    use crate::llm::Usage;
 
     #[test]
     fn long_results_keep_their_start_and_end() {
@@ -1010,5 +1023,47 @@ mod shorten_tests {
             shortened("aéééééébbbbbyz".into(), 8),
             "aééééé\n[... 6 characters left out ...]\nyz"
         );
+    }
+
+    #[test]
+    fn add_usage_accumulates_optional_token_fields_without_losing_none() {
+        let mut total = None;
+        // None + None preserves None on optional fields.
+        add_usage(&mut total, Some(&Usage::new(10, 5)));
+        let u = total.as_ref().unwrap();
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (10, 5, 15));
+        assert_eq!(u.cached_tokens, None);
+        assert_eq!(u.cache_creation_tokens, None);
+        assert_eq!(u.reasoning_tokens, None);
+
+        // None + Some(b) = Some(b).
+        let second = Usage::new(20, 10)
+            .with_cached_tokens(12)
+            .with_cache_creation_tokens(4)
+            .with_reasoning_tokens(6);
+        add_usage(&mut total, Some(&second));
+        let u = total.as_ref().unwrap();
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (30, 15, 45));
+        assert_eq!(u.cached_tokens, Some(12));
+        assert_eq!(u.cache_creation_tokens, Some(4));
+        assert_eq!(u.reasoning_tokens, Some(6));
+
+        // Some(a) + None = Some(a).
+        add_usage(&mut total, Some(&Usage::new(5, 2)));
+        let u = total.as_ref().unwrap();
+        assert_eq!(u.cached_tokens, Some(12));
+        assert_eq!(u.cache_creation_tokens, Some(4));
+        assert_eq!(u.reasoning_tokens, Some(6));
+
+        // Some(a) + Some(b) = Some(a.saturating_add(b)).
+        let overflow = Usage::new(1, 1)
+            .with_cached_tokens(u32::MAX)
+            .with_cache_creation_tokens(10)
+            .with_reasoning_tokens(u32::MAX);
+        add_usage(&mut total, Some(&overflow));
+        let u = total.as_ref().unwrap();
+        assert_eq!(u.cached_tokens, Some(u32::MAX));
+        assert_eq!(u.cache_creation_tokens, Some(14));
+        assert_eq!(u.reasoning_tokens, Some(u32::MAX));
     }
 }

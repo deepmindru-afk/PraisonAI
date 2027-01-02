@@ -41,6 +41,7 @@ const MAX_PROVIDER_WAIT: Duration = Duration::from_secs(60);
 
 /// Task output containing the result of task execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TaskOutput {
     /// Raw output string
     pub raw: String,
@@ -125,6 +126,7 @@ impl std::fmt::Display for TaskOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
+#[non_exhaustive]
 pub enum TaskStatus {
     /// Not started
     #[default]
@@ -143,6 +145,7 @@ pub enum TaskStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
+#[non_exhaustive]
 pub enum TaskType {
     /// Standard task
     #[default]
@@ -160,6 +163,7 @@ pub enum TaskType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
+#[non_exhaustive]
 pub enum OnError {
     /// Stop workflow on error
     #[default]
@@ -172,6 +176,7 @@ pub enum OnError {
 
 /// Task configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TaskConfig {
     /// Maximum retries after the first attempt, with [`OnError::Retry`]
     pub max_retries: u32,
@@ -202,6 +207,7 @@ impl Default for TaskConfig {
 
 /// A unit of work that can be executed by an Agent
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Task {
     /// Unique task ID
     pub id: String,

@@ -56,6 +56,7 @@ const DEFAULT_MAX_MESSAGES: usize = 100;
 
 /// A single message in a session
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionMessage {
     /// Message role: "user", "assistant", "system", "tool"
     pub role: String,
@@ -164,6 +165,7 @@ impl From<&Message> for SessionMessage {
 
 /// Complete session data structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionData {
     /// Session ID
     pub session_id: String,

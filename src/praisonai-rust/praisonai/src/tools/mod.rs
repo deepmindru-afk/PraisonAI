@@ -35,6 +35,7 @@ use crate::error::{Error, Result};
 /// `success` decides which of the other fields counts: `value` when it is
 /// `true`, `error` when it is `false`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolResult {
     /// The tool name
     pub name: String,
@@ -148,6 +149,7 @@ pub fn validate_tool_name(name: &str) -> Result<()> {
 
 /// Tool definition for LLM function calling
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolDefinition {
     /// Tool name
     pub name: String,
@@ -155,6 +157,21 @@ pub struct ToolDefinition {
     pub description: String,
     /// Parameter schema (JSON Schema)
     pub parameters: Value,
+}
+
+impl ToolDefinition {
+    /// Create a new tool definition
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
 }
 
 /// Registry for managing tools

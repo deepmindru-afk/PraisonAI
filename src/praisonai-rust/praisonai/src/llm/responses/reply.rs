@@ -451,9 +451,15 @@ impl Answer {
                 )))
             }
         };
-        self.usage = response
-            .get("usage")
-            .and_then(|usage| token_counts(usage, "input_tokens", "output_tokens"));
+        self.usage = response.get("usage").and_then(|usage| {
+            token_counts(
+                usage,
+                "input_tokens",
+                "input_tokens_details",
+                "output_tokens",
+                "output_tokens_details",
+            )
+        });
         // Some servers leave it empty after a stream.
         let output = array(response.get("output"));
         let output: Vec<_> = (output.iter())
@@ -1237,6 +1243,9 @@ mod tests {
             usage.total_tokens,
         ];
         assert_eq!(counts, [5, 3, 8]);
+        assert_eq!(usage.cached_tokens, Some(1));
+        assert_eq!(usage.cache_creation_tokens, None);
+        assert_eq!(usage.reasoning_tokens, Some(2));
 
         let [a, b] = &reply.tool_calls[..] else {
             panic!("not two calls");
@@ -1813,6 +1822,20 @@ mod tests {
                 let counts = usage.map(|u| (u.prompt_tokens, u.completion_tokens, u.total_tokens));
                 assert_eq!(counts, expected);
             }
+        }
+    }
+
+    #[test]
+    fn usage_details_are_parsed_for_whole_and_streamed_responses() {
+        let reply_json = response(json!([text("hi")]));
+        for answer in [read(&reply_json), feed(&[end(&reply_json)]).1] {
+            let usage = answer.unwrap().usage.expect("usage expected");
+            assert_eq!(usage.prompt_tokens, 5);
+            assert_eq!(usage.completion_tokens, 3);
+            assert_eq!(usage.total_tokens, 8);
+            assert_eq!(usage.cached_tokens, Some(1));
+            assert_eq!(usage.cache_creation_tokens, None);
+            assert_eq!(usage.reasoning_tokens, Some(2));
         }
     }
 

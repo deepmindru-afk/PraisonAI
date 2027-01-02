@@ -27,11 +27,7 @@ async fn a_tools_own_definition_reaches_the_model() {
             Ok(Value::Null)
         }
         fn definition(&self) -> ToolDefinition {
-            ToolDefinition {
-                name: "custom".into(),
-                description: "the long version".into(),
-                parameters: self.parameters_schema(),
-            }
+            ToolDefinition::new("custom", "the long version", self.parameters_schema())
         }
     }
     let server = Server::script([Reply::text("hello")]);

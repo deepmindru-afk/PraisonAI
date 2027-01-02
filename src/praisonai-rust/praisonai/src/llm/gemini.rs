@@ -659,8 +659,14 @@ fn usage(chunk: &Value) -> Option<Usage> {
     let tool_use = count("toolUsePromptTokenCount");
     let candidates = count("candidatesTokenCount");
     let thoughts = count("thoughtsTokenCount");
+    let cached = count("cachedContentTokenCount");
     let total = count("totalTokenCount");
-    prompt.or(tool_use).or(candidates).or(thoughts).or(total)?;
+    prompt
+        .or(tool_use)
+        .or(candidates)
+        .or(thoughts)
+        .or(cached)
+        .or(total)?;
     let prompt_tokens = prompt.unwrap_or(0).saturating_add(tool_use.unwrap_or(0));
     let completion_tokens = candidates.unwrap_or(0).saturating_add(thoughts.unwrap_or(0));
     let total_tokens = total
@@ -670,6 +676,9 @@ fn usage(chunk: &Value) -> Option<Usage> {
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        cached_tokens: cached,
+        cache_creation_tokens: None,
+        reasoning_tokens: thoughts,
     })
 }
 
@@ -1072,7 +1081,7 @@ mod tests {
         );
         reply["usageMetadata"] = json!({
             "promptTokenCount": 10, "toolUsePromptTokenCount": 1, "candidatesTokenCount": 5,
-            "thoughtsTokenCount": 7, "totalTokenCount": 23,
+            "thoughtsTokenCount": 7, "cachedContentTokenCount": 6, "totalTokenCount": 23,
         });
         let reply = read(reply).unwrap();
         assert_eq!(reply.content, "Let me look");
@@ -1081,6 +1090,9 @@ mod tests {
         let usage = reply.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (11, 12));
         assert_eq!(usage.total_tokens, 23);
+        assert_eq!(usage.cached_tokens, Some(6));
+        assert_eq!(usage.cache_creation_tokens, None);
+        assert_eq!(usage.reasoning_tokens, Some(7));
 
         let [first, second, third] = &reply.tool_calls[..] else {
             panic!("{:?}", reply.tool_calls);
@@ -1198,6 +1210,7 @@ mod tests {
                 "promptTokenCount": 12,
                 "candidatesTokenCount": 7,
                 "thoughtsTokenCount": 3,
+                "cachedContentTokenCount": 4,
                 "totalTokenCount": 22,
             },
         });
@@ -1216,6 +1229,9 @@ mod tests {
             (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
             (12, 10, 22)
         );
+        assert_eq!(usage.cached_tokens, Some(4));
+        assert_eq!(usage.cache_creation_tokens, None);
+        assert_eq!(usage.reasoning_tokens, Some(3));
     }
 
     #[tokio::test]

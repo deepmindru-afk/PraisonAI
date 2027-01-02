@@ -1556,13 +1556,7 @@ impl praisonai::LlmProvider for Busy {
             .iter()
             .rfind(|m| m.role == Role::User && m.content.starts_with("pay"))
             .unwrap();
-        let mut reply = praisonai::LlmResponse {
-            content: String::new(),
-            tool_calls: vec![],
-            finish_reason: Some("stop".into()),
-            usage: None,
-            ..Default::default()
-        };
+        let mut reply = praisonai::LlmResponse::default().with_finish_reason("stop");
         match last.role {
             Role::Tool => reply.content = "ok".into(),
             Role::User if last.content.contains("not accepted") => {
@@ -1681,11 +1675,7 @@ async fn buffered_stream_with_controls_uses_streaming_provider_path() {
         ) -> praisonai::Result<LlmResponse> {
             self.respond_calls.fetch_add(1, Ordering::SeqCst);
             let content = self.replies.lock().unwrap().remove(0);
-            Ok(LlmResponse {
-                content,
-                finish_reason: Some("stop".into()),
-                ..Default::default()
-            })
+            Ok(LlmResponse::text(content).with_finish_reason("stop"))
         }
         async fn chat_stream(
             &self,
@@ -1703,11 +1693,7 @@ async fn buffered_stream_with_controls_uses_streaming_provider_path() {
             let content = self.replies.lock().unwrap().remove(0);
             let half = content.len() / 2;
             let (first, second) = (content[..half].to_string(), content[half..].to_string());
-            let reply = LlmResponse {
-                content,
-                finish_reason: Some("stop".into()),
-                ..Default::default()
-            };
+            let reply = LlmResponse::text(content).with_finish_reason("stop");
             let events = vec![
                 Ok(LlmEvent::TextDelta(first)),
                 Ok(LlmEvent::TextDelta(second)),

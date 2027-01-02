@@ -943,6 +943,7 @@ fn split_trimmed(text: &str, mut ends: Vec<usize>) -> Vec<&str> {
 
 /// Knowledge configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KnowledgeConfig {
     /// Chunking configuration
     pub chunking: ChunkingConfig,

@@ -28,6 +28,7 @@ use super::Agent;
 /// Configuration for an agent, as [`AgentBuilder`] keeps it. Set it with the
 /// methods of the builder.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AgentConfig {
     /// Most model calls one run may make
     pub max_iterations: usize,

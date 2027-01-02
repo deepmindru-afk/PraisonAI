@@ -47,6 +47,7 @@ const DEFAULT_MAX_TASK_STEPS: usize = 50;
 /// Process type for workflow execution
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Process {
     /// Execute agents sequentially
     #[default]
@@ -60,6 +61,7 @@ pub enum Process {
 
 /// Step result from workflow execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StepResult {
     /// Agent name that produced this result
     pub agent: String,
@@ -95,6 +97,7 @@ impl StepResult {
 
 /// Workflow context passed between agents
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WorkflowContext {
     /// Variables. `{{name}}` in the task is replaced by their value when the
     /// context is passed to `execute_with`. A successful agent sets
@@ -980,6 +983,7 @@ pub struct AgentFlow {
 }
 
 /// A step in a workflow
+#[non_exhaustive]
 pub enum FlowStep {
     /// Execute a single agent
     Agent(Arc<Agent>),

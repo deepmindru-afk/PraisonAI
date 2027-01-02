@@ -7,6 +7,7 @@ use std::sync::Arc;
 use praisonai::conditions::{
     ConditionProtocol, DictCondition, ExpressionCondition, RoutingConditionProtocol,
 };
+use praisonai::embedding::EmbeddingProvider;
 use praisonai::eval::{AccuracyEvaluator, AccuracyResult, Evaluator};
 use praisonai::guardrails::{AsyncGuardrail, Guardrail, LengthGuardrail, LlmGuardrail};
 use praisonai::knowledge::{
@@ -33,6 +34,7 @@ use praisonai::{async_trait, Agent, MemoryConfig, Result};
 fn assert_session_store<T: SessionStore>(_: &T) {}
 fn assert_memory_adapter<T: MemoryAdapter>(_: &T) {}
 fn assert_llm_provider<T: LlmProvider>(_: &T) {}
+fn assert_embedding_provider<T: EmbeddingProvider>(_: &T) {}
 fn assert_tool<T: Tool>(_: &T) {}
 fn assert_vector_store<T: VectorStoreProtocol>(_: &T) {}
 fn assert_retriever<T: RetrieverProtocol>(_: &T) {}
@@ -48,6 +50,15 @@ fn assert_trace_exporter<T: TraceExporter>(_: &T) {}
 fn assert_context_trace_sink<T: ContextTraceSinkProtocol>(_: &T) {}
 fn assert_stream_callback<T: StreamCallback>(_: &T) {}
 fn assert_async_stream_callback<T: AsyncStreamCallback>(_: &T) {}
+
+struct DummyEmbeddingProvider;
+
+#[async_trait]
+impl EmbeddingProvider for DummyEmbeddingProvider {
+    async fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| vec![t.len() as f32]).collect())
+    }
+}
 
 struct DummySandbox {
     running: AtomicBool,
@@ -205,6 +216,10 @@ async fn arc_dyn_blanket_impls_work_across_all_core_traits() {
         llm.chat(&[Message::user("hi")], None).await.unwrap().content,
         "ok"
     );
+
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(DummyEmbeddingProvider);
+    assert_embedding_provider(&embedder);
+    assert_eq!(embedder.embed_texts(&["abc"]).await.unwrap(), vec![vec![3.0]]);
 
     let tool: Arc<dyn Tool> = Arc::new(FunctionTool::new(
         "echo",

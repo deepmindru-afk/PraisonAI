@@ -104,6 +104,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Any other key is stored in `extra`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HookEvent {
     /// Before tool execution
     BeforeTool,
@@ -171,6 +172,7 @@ pub enum HookDecision {
 
 /// Input data for hooks
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HookInput {
     /// Session ID
     pub session_id: String,
@@ -293,6 +295,7 @@ impl HookInput {
 
 /// Result from a hook execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HookResult {
     /// Decision (allow, deny, block, ask)
     pub decision: HookDecision,

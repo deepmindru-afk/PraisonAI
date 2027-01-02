@@ -219,6 +219,7 @@ pub enum CitationsMode {
 
 /// Configuration for RAG pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RAGConfig {
     /// Maximum number of chunks to retrieve
     pub top_k: usize,

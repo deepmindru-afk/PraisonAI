@@ -81,6 +81,7 @@ pub enum ContextPolicy {
 /// This consolidates all handoff-related settings including context policy,
 /// timeouts, concurrency control, and safety features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HandoffConfig {
     /// How to share context during handoff (default: summary for safety)
     #[serde(default)]
@@ -247,6 +248,7 @@ impl HandoffConfig {
 
 /// Data passed to a handoff target agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HandoffInputData {
     /// Messages to pass to target agent
     pub messages: Vec<Value>,
@@ -291,6 +293,7 @@ impl HandoffInputData {
 
 /// Result of a handoff operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HandoffResult {
     /// Whether the handoff succeeded
     pub success: bool,

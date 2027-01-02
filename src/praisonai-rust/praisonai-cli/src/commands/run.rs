@@ -332,6 +332,7 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
         Process::Sequential => run_in_order(&steps, verbose).await,
         Process::Parallel => run_together(&steps, verbose).await,
         Process::Hierarchical => unreachable!("handled above"),
+        other => anyhow::bail!("unsupported workflow process: {other:?}"),
     }
 }
 

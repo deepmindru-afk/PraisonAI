@@ -337,24 +337,48 @@ pub(super) fn arguments(value: Option<&Value>) -> String {
 }
 
 fn usage(body: &Value) -> Option<Usage> {
-    token_counts(body.get("usage")?, "prompt_tokens", "completion_tokens")
+    token_counts(
+        body.get("usage")?,
+        "prompt_tokens",
+        "prompt_tokens_details",
+        "completion_tokens",
+        "completion_tokens_details",
+    )
 }
 
 /// Token counts, or `None` if the server sent none: unknown is not zero.
-/// `prompt` and `completion` are the names of two of them.
-pub(super) fn token_counts(usage: &Value, prompt: &str, completion: &str) -> Option<Usage> {
-    let count = |name: &str| {
-        let count = usage.get(name)?.as_u64()?;
+/// `prompt` and `completion` are the names of the input/output token fields,
+/// and `prompt_details` / `completion_details` are their detail objects.
+pub(super) fn token_counts(
+    usage: &Value,
+    prompt: &str,
+    prompt_details: &str,
+    completion: &str,
+    completion_details: &str,
+) -> Option<Usage> {
+    let clamp = |value: &Value| {
+        let count = value.as_u64()?;
         Some(u32::try_from(count).unwrap_or(u32::MAX))
     };
+    let count = |name: &str| clamp(usage.get(name)?);
+    let detail = |group: &str, name: &str| clamp(usage.get(group)?.get(name)?);
     let (prompt, completion) = (count(prompt), count(completion));
     let total = count("total_tokens");
-    prompt.or(completion).or(total)?;
+    let cached_tokens = detail(prompt_details, "cached_tokens");
+    let reasoning_tokens = detail(completion_details, "reasoning_tokens");
+    prompt
+        .or(completion)
+        .or(total)
+        .or(cached_tokens)
+        .or(reasoning_tokens)?;
     let (prompt, completion) = (prompt.unwrap_or(0), completion.unwrap_or(0));
     Some(Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total.unwrap_or_else(|| prompt.saturating_add(completion)),
+        cached_tokens,
+        cache_creation_tokens: None,
+        reasoning_tokens,
     })
 }
 
@@ -420,12 +444,49 @@ mod tests {
         let usage_of = |usage: Value| super::usage(&json!({ "usage": usage }));
         let partial = usage_of(json!({"prompt_tokens": 3, "completion_tokens": 4})).unwrap();
         assert_eq!(partial.total_tokens, 7);
+        assert_eq!(partial.cached_tokens, None);
+        assert_eq!(partial.cache_creation_tokens, None);
+        assert_eq!(partial.reasoning_tokens, None);
         let only_total = usage_of(json!({"total_tokens": 9})).unwrap();
         assert_eq!((only_total.prompt_tokens, only_total.total_tokens), (0, 9));
         let huge = usage_of(json!({"prompt_tokens": u64::MAX})).unwrap();
         assert_eq!(huge.prompt_tokens, u32::MAX);
         assert!(usage_of(json!({})).is_none());
         assert!(usage_of(json!(null)).is_none());
+    }
+
+    #[test]
+    fn usage_details_are_parsed_for_whole_and_streamed_replies() {
+        let usage_json = json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+            "total_tokens": 165,
+            "prompt_tokens_details": {"cached_tokens": 80},
+            "completion_tokens_details": {"reasoning_tokens": 25},
+        });
+        let body = json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": usage_json,
+        });
+        let whole = parse_reply(body.to_string().as_bytes()).unwrap();
+        let u = whole.usage.expect("whole usage");
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens),
+            (120, 45, 165)
+        );
+        assert_eq!(u.cached_tokens, Some(80));
+        assert_eq!(u.cache_creation_tokens, None);
+        assert_eq!(u.reasoning_tokens, Some(25));
+
+        let mut streamed = StreamedReply::default();
+        streamed
+            .apply(&json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}))
+            .unwrap();
+        streamed
+            .apply(&json!({"choices": [], "usage": usage_json}))
+            .unwrap();
+        let reply = streamed.complete().unwrap();
+        assert_eq!(reply.usage, Some(u));
     }
 
     #[test]

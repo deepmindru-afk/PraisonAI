@@ -315,14 +315,9 @@ async fn a_provider_with_only_chat_is_called_as_before() {
             let mut calls = self.0.lock().unwrap();
             calls.push((messages.len(), tools.map(<[_]>::len)));
             Ok(match calls.len() {
-                1 => LlmResponse {
-                    tool_calls: vec![ToolCall::new("call_1", "lookup", "{}")],
-                    ..Default::default()
-                },
-                _ => LlmResponse {
-                    content: "done".into(),
-                    ..Default::default()
-                },
+                1 => LlmResponse::default()
+                    .with_tool_calls(vec![ToolCall::new("call_1", "lookup", "{}")]),
+                _ => LlmResponse::text("done"),
             })
         }
         async fn chat_stream(
