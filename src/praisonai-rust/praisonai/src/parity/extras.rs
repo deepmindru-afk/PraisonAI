@@ -336,29 +336,7 @@ impl LLMGuardrail {
 // Handoff Errors
 // =============================================================================
 
-/// Base error type for handoff operations
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum HandoffError {
-    /// Cycle detected in handoff chain
-    #[error("Handoff cycle detected: {agents:?}")]
-    Cycle { agents: Vec<String> },
-    
-    /// Maximum handoff depth exceeded
-    #[error("Maximum handoff depth {max_depth} exceeded")]
-    DepthExceeded { max_depth: usize },
-    
-    /// Handoff timeout
-    #[error("Handoff timed out after {timeout_ms}ms")]
-    Timeout { timeout_ms: u64 },
-    
-    /// Agent not found
-    #[error("Agent not found: {name}")]
-    AgentNotFound { name: String },
-    
-    /// Invalid handoff configuration
-    #[error("Invalid handoff configuration: {message}")]
-    InvalidConfig { message: String },
-}
+pub use crate::handoff::HandoffError;
 
 /// Handoff cycle error (convenience type)
 pub type HandoffCycleError = HandoffError;

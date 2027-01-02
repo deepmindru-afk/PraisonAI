@@ -1,11 +1,11 @@
-//! The embedding functions of the parity module against a local server.
+//! The embedding functions of the embedding module against a local server.
 //!
 //! One test in a file of its own, because it sets environment variables.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
-use praisonai::parity::{aembeddings, embed};
+use praisonai::{aembeddings, embed};
 
 /// Answer `count` requests: the vector of the n-th text is `[n, length]`.
 fn serve(listener: TcpListener, count: usize) {

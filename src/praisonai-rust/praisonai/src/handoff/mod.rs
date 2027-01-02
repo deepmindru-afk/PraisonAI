@@ -45,7 +45,6 @@ use tokio::sync::Semaphore;
 use crate::agent::{answer_for_model, delegation_chain, Agent, Progress, RunOutput};
 use crate::context::estimate_messages_tokens;
 use crate::error::{Error, Result};
-use crate::parity::HandoffError;
 use crate::sync;
 use crate::tools::{validate_tool_name, Tool};
 use crate::values;
@@ -380,6 +379,30 @@ impl Default for HandoffResult {
 // =============================================================================
 // HANDOFF ERRORS
 // =============================================================================
+
+/// Base error type for handoff operations
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum HandoffError {
+    /// Cycle detected in handoff chain
+    #[error("Handoff cycle detected: {agents:?}")]
+    Cycle { agents: Vec<String> },
+
+    /// Maximum handoff depth exceeded
+    #[error("Maximum handoff depth {max_depth} exceeded")]
+    DepthExceeded { max_depth: usize },
+
+    /// Handoff timeout
+    #[error("Handoff timed out after {timeout_ms}ms")]
+    Timeout { timeout_ms: u64 },
+
+    /// Agent not found
+    #[error("Agent not found: {name}")]
+    AgentNotFound { name: String },
+
+    /// Invalid handoff configuration
+    #[error("Invalid handoff configuration: {message}")]
+    InvalidConfig { message: String },
+}
 
 /// Error when a cycle is detected in handoff chain.
 #[derive(Debug, Clone)]

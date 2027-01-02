@@ -2015,7 +2015,8 @@
       ]
     },
     "cargoFeatures": [
-      "default"
+      "default",
+      "parity"
     ]
   },
   "gapMatrix": {

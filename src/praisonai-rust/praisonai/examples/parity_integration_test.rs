@@ -2,10 +2,11 @@
 //!
 //! This example checks that the parity types can be made and the simple functions
 //! answer. It is not proof that every feature works like in Python.
-//! Run with: cargo run --example parity_integration_test
+//! Run with: cargo run --example parity_integration_test --features parity
 //!
 //! Set OPENAI_API_KEY to also call the embeddings API.
 
+#[cfg(feature = "parity")]
 use praisonai::{
     // Deep Research Types
     DeepResearchCitation, ReasoningStep, WebSearchCall, CodeExecutionStep, FileSearchCall,
@@ -42,6 +43,15 @@ use praisonai::{
     A2A, AGUI, AGUIEvent,
 };
 
+#[cfg(not(feature = "parity"))]
+fn main() {
+    eprintln!(
+        "Enable the `parity` feature to run this example: \
+         cargo run --example parity_integration_test --features parity"
+    );
+}
+
+#[cfg(feature = "parity")]
 fn main() {
     println!("╔══════════════════════════════════════════════════════════════╗");
     println!("║     PraisonAI Rust SDK - Parity Feature Integration Tests    ║");

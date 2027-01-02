@@ -69,6 +69,7 @@ pub mod planning;
 pub mod plugins;
 pub mod policy;
 pub mod presets;
+#[cfg(feature = "parity")]
 pub mod protocols;
 pub mod rag;
 pub mod sandbox;
@@ -86,7 +87,8 @@ pub mod trace;
 mod values;
 pub mod workflows;
 
-// Parity module - Python SDK feature parity
+// Parity module - Python SDK feature parity (opt-in via `feature = "parity"`)
+#[cfg(feature = "parity")]
 pub mod parity;
 
 // Re-export core types for simple API
@@ -163,8 +165,8 @@ pub use workflows::{
 
 // Handoff system
 pub use handoff::{
-    BoundHandoff, ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffFilters, HandoffInputData,
-    HandoffResult, HandoffTool,
+    BoundHandoff, ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffError,
+    HandoffFilters, HandoffInputData, HandoffResult, HandoffTool,
 };
 
 // Context management
@@ -205,7 +207,8 @@ pub use mcp::{
     TransportType, MCP,
 };
 
-// Protocol system
+// Protocol system (Python-parity shadow traits, opt-in via `feature = "parity"`)
+#[cfg(feature = "parity")]
 pub use protocols::{
     AgentMetrics, AgentOSConfig, AgentOSProtocol, AgentProtocol, BotAction, BotAttachment,
     BotMessage, BotProtocol, BotResponse, LlmMessage, LlmProtocol, LlmResponse as ProtocolLlmResponse,
@@ -374,7 +377,8 @@ pub use specialized_agents::{
     RewriteResult, RewriteStrategy,
 };
 
-// Parity module - Python SDK feature parity exports
+// Parity module - Python SDK feature parity exports (opt-in via `feature = "parity"`)
+#[cfg(feature = "parity")]
 pub use parity::{
     // UI protocols
     A2A, AGUI, A2AAgentCard, A2AAgentCapabilities, A2AAgentSkill, A2ATask, A2ATaskState,
@@ -428,8 +432,8 @@ pub use parity::{
     RAGCitation, RetrievalPolicy, RagRetrievalPolicy,
     // Guardrail types (extras)
     LLMGuardrail,
-    // Handoff errors (extras)
-    HandoffError, HandoffCycleError, HandoffDepthError, HandoffTimeoutError,
+    // Handoff error aliases (extras; canonical `HandoffError` is always exported from `handoff`)
+    HandoffCycleError, HandoffDepthError, HandoffTimeoutError,
     // App protocols (extras) - renamed to avoid conflicts
     AgentAppProtocol, AgentOSProtocol as ParityAgentOSProtocol, AgentAppConfig,
     // Sandbox types (extras)

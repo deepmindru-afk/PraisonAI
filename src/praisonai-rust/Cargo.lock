@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "praisonai"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "praisonai-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "praisonai-derive"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "proc-macro2",

@@ -2,23 +2,29 @@
 //! public API only.
 
 use std::collections::HashMap;
+#[cfg(feature = "parity")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use praisonai::bots;
+use praisonai::config;
 use praisonai::gateway::{EventType, GatewayConfig, GatewayEvent, GatewayMessage};
 use praisonai::handoff::{ContextPolicy, HandoffConfig};
+#[cfg(feature = "parity")]
 use praisonai::parity::{
-    config_loader, display_types, extras, param_resolver, parse_utils, plugins, specialized,
+    display_types, extras, param_resolver, parse_utils, plugins, specialized,
     telemetry_funcs, ui, workflow_aliases,
 };
+#[cfg(feature = "parity")]
 use praisonai::protocols::AgentOSConfig;
 use praisonai::sandbox::{ResourceLimits, SandboxResult, SandboxStatus};
 use praisonai::thinking::{BudgetLevel, ThinkingBudget};
 use serde_json::{json, Value};
 
 /// Held by tests that use the process-wide callbacks or logs.
+#[cfg(feature = "parity")]
 static GLOBALS: Mutex<()> = Mutex::new(());
 
+#[cfg(feature = "parity")]
 fn globals() -> MutexGuard<'static, ()> {
     GLOBALS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -52,12 +58,17 @@ fn debug_output_hides_credentials() {
         .webhooks("https://hooks.example/T0/s3cret")
         .extra("app_token", json!("s3cret"));
     let gateway = GatewayConfig::new().auth("s3cret");
-    let os = AgentOSConfig::new("https://os.example").api_key("s3cret");
-    let defaults = config_loader::DefaultsConfig {
+    let defaults = praisonai::config::DefaultsConfig {
         api_key: Some("s3cret".into()),
         ..Default::default()
     };
-    for text in [format!("{bot:?}"), format!("{gateway:?}"), format!("{os:?}"), format!("{defaults:?}")] {
+    for text in [format!("{bot:?}"), format!("{gateway:?}"), format!("{defaults:?}")] {
+        assert!(!text.contains("s3cret"), "{text}");
+    }
+    #[cfg(feature = "parity")]
+    {
+        let os = AgentOSConfig::new("https://os.example").api_key("s3cret");
+        let text = format!("{os:?}");
         assert!(!text.contains("s3cret"), "{text}");
     }
 }
@@ -80,11 +91,13 @@ fn messages_without_a_session_do_not_share_one() {
 
 // --- no invented results ----------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn load_plugin_does_not_claim_success() {
     assert!(extras::load_plugin("/no/such/plugin.so").is_err());
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn auto_rag_answers_come_from_the_documents() {
     let dir = std::env::temp_dir().join(format!("surfaces-{}", std::process::id()));
@@ -107,8 +120,10 @@ fn auto_rag_answers_come_from_the_documents() {
 
 // --- approval ---------------------------------------------------------------
 
+#[cfg(feature = "parity")]
 struct Answer(display_types::ApprovalDecision);
 
+#[cfg(feature = "parity")]
 impl display_types::ApprovalCallback for Answer {
     fn request_approval(
         &self,
@@ -120,6 +135,7 @@ impl display_types::ApprovalCallback for Answer {
     }
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn parity_approval_is_the_real_approval_system() {
     use display_types::{ApprovalDecision, RiskLevel};
@@ -145,6 +161,7 @@ fn parity_approval_is_the_real_approval_system() {
 
 // --- display ----------------------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_display_callback_may_change_the_callbacks() {
     struct Once;
@@ -165,6 +182,7 @@ fn a_display_callback_may_change_the_callbacks() {
     assert!(finished.is_ok(), "deadlock");
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn both_error_logs_are_the_same_log() {
     let _guard = globals();
@@ -176,6 +194,7 @@ fn both_error_logs_are_the_same_log() {
 
 // --- deep research ----------------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn citation_offsets_count_characters() {
     let report = extras::DeepResearchResponse::new("Größe: 3 km");
@@ -190,6 +209,7 @@ fn citation_offsets_count_characters() {
     assert_eq!(report.get_citation_text(&cite(0, 99)), "");
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_tracked_workflow_stays_in_its_trace() {
     let parent = extras::trace_context();
@@ -201,6 +221,7 @@ fn a_tracked_workflow_stays_in_its_trace() {
 
 // --- parsing model output ---------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn json_is_found_whole_or_not_at_all() {
     use parse_utils::extract_json;
@@ -210,6 +231,7 @@ fn json_is_found_whole_or_not_at_all() {
     assert_eq!(extract_json("{not json}"), None);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_one_line_code_fence_keeps_its_content() {
     use parse_utils::clean_triple_backticks;
@@ -219,6 +241,7 @@ fn a_one_line_code_fence_keeps_its_content() {
     assert_eq!(clean_triple_backticks("```json\n{}"), "{}");
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn urls_are_not_policies() {
     assert!(!parse_utils::is_policy_string("postgres://localhost/db"));
@@ -227,6 +250,7 @@ fn urls_are_not_policies() {
 
 // --- parameter resolution ---------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn presets_are_those_of_the_presets_module() {
     let resolved = |value: param_resolver::ResolvedValue| value.to_json();
@@ -238,6 +262,7 @@ fn presets_are_those_of_the_presets_module() {
     assert_eq!(resolved(param_resolver::resolve_output(&json!(["silent"])))["verbose"], false);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn overrides_are_never_dropped() {
     let resolved = |value: Value| param_resolver::resolve_output(&value).to_json();
@@ -251,9 +276,9 @@ fn overrides_are_never_dropped() {
 #[test]
 fn an_empty_plugins_variable_enables_nothing() {
     std::env::set_var("PRAISONAI_PLUGINS", "");
-    let empty = config_loader::is_plugins_enabled();
+    let empty = config::is_plugins_enabled();
     std::env::set_var("PRAISONAI_PLUGINS", " , ");
-    let blank_names = config_loader::is_plugins_enabled();
+    let blank_names = config::is_plugins_enabled();
     std::env::remove_var("PRAISONAI_PLUGINS");
     assert!(!empty);
     assert!(!blank_names);
@@ -263,19 +288,19 @@ fn an_empty_plugins_variable_enables_nothing() {
 fn config_defaults_do_not_depend_on_how_it_was_made() {
     let same = |a: Value, b: Value| assert_eq!(a, b);
     same(
-        json!(config_loader::PluginsConfig::default()),
-        json!(serde_json::from_value::<config_loader::PluginsConfig>(json!({})).unwrap()),
+        json!(config::PluginsConfig::default()),
+        json!(serde_json::from_value::<config::PluginsConfig>(json!({})).unwrap()),
     );
     same(
-        json!(config_loader::DefaultsConfig::default()),
-        json!(serde_json::from_value::<config_loader::DefaultsConfig>(json!({})).unwrap()),
+        json!(config::DefaultsConfig::default()),
+        json!(serde_json::from_value::<config::DefaultsConfig>(json!({})).unwrap()),
     );
 }
 
 #[test]
 fn plugins_can_be_enabled_with_text() {
     let enabled = |value: Value| {
-        serde_json::from_value::<config_loader::PluginsConfig>(json!({ "enabled": value }))
+        serde_json::from_value::<config::PluginsConfig>(json!({ "enabled": value }))
             .unwrap()
             .enabled
     };
@@ -286,14 +311,15 @@ fn plugins_can_be_enabled_with_text() {
 
 #[test]
 fn a_config_typo_is_explained() {
-    let error = config_loader::validate_config(&json!({"plugins": {"enabeld": true}})).unwrap_err();
+    let error = config::validate_config(&json!({"plugins": {"enabeld": true}})).unwrap_err();
     assert!(error.to_string().ends_with("Did you mean 'enabled'?"), "{error}");
-    let error = config_loader::validate_config(&json!({"zzz": 1})).unwrap_err();
+    let error = config::validate_config(&json!({"zzz": 1})).unwrap_err();
     assert!(!error.to_string().contains("Did you mean"), "{error}");
 }
 
 // --- protocols on the wire --------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn ag_ui_events_use_the_protocol_names() {
     assert_eq!(
@@ -311,6 +337,7 @@ fn ag_ui_events_use_the_protocol_names() {
     );
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn ag_ui_input_from_a_client_is_read() {
     let input: ui::AGUIRunInput = serde_json::from_value(json!({
@@ -329,6 +356,7 @@ fn ag_ui_input_from_a_client_is_read() {
     assert_eq!(text, ["Be brief", "Hi", ""]);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn an_a2a_card_has_every_required_field() {
     let card = ui::A2AAgentCard::new("Ann", "Helps", "https://a.example").skill(ui::A2AAgentSkill {
@@ -352,6 +380,7 @@ fn an_a2a_card_has_every_required_field() {
     assert_eq!(serde_json::from_value::<ui::A2AAgentCard>(other).unwrap().skills[0].name, "X");
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a2a_task_states_use_the_protocol_names() {
     let states = [
@@ -368,6 +397,7 @@ fn a2a_task_states_use_the_protocol_names() {
 
 // --- context, plans, traces -------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn recent_context_is_in_order_and_within_its_tokens() {
     let mut agent = specialized::create_context_agent_with_config(specialized::ContextAgentConfig {
@@ -381,6 +411,7 @@ fn recent_context_is_in_order_and_within_its_tokens() {
     assert_eq!(kept, ["b", "c"]);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_plan_cannot_run_past_its_end() {
     let mut agent = specialized::PlanningAgent::default();
@@ -392,6 +423,7 @@ fn a_plan_cannot_run_past_its_end() {
     assert_eq!(agent.progress(), 100.0);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_default_trace_sink_keeps_events() {
     use specialized::TraceSinkProtocol;
@@ -402,6 +434,7 @@ fn a_default_trace_sink_keeps_events() {
 
 // --- plugins ----------------------------------------------------------------
 
+#[cfg(feature = "parity")]
 #[test]
 fn plugin_templates_are_safe_and_typed() {
     let code = plugins::get_plugin_template(plugins::PluginType::Hook, "my-hook\"; evil!(");
@@ -415,6 +448,7 @@ fn plugin_templates_are_safe_and_typed() {
 // --- telemetry, handoff -----------------------------------------------------
 
 /// Every variable that switches telemetry off.
+#[cfg(feature = "parity")]
 const OPT_OUTS: [&str; 4] = [
     "DO_NOT_TRACK",
     "PRAISONAI_TELEMETRY_DISABLED",
@@ -423,10 +457,12 @@ const OPT_OUTS: [&str; 4] = [
 ];
 
 /// Set in the process that [`runs_alone`] starts, to the opt-out it was given.
+#[cfg(feature = "parity")]
 const ALONE: &str = "SURFACES_TEST_ALONE";
 
 /// Run one test of this file in its own process, with no opt-out except the
 /// given one, whatever the environment of this process says.
+#[cfg(feature = "parity")]
 fn runs_alone(test: &str, opt_out: &str) {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", test]).env(ALONE, opt_out);
@@ -442,6 +478,7 @@ fn runs_alone(test: &str, opt_out: &str) {
     assert!(output.status.success() && shown.contains("1 passed"), "{opt_out}: {shown}");
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn an_opt_out_beats_enable_telemetry() {
     let Ok(opt_out) = std::env::var(ALONE) else {
@@ -455,6 +492,7 @@ fn an_opt_out_beats_enable_telemetry() {
 }
 
 /// Alone, so that nothing else has made the global instance.
+#[cfg(feature = "parity")]
 #[test]
 fn telemetry_cleanup_does_not_need_the_global_instance() {
     if std::env::var(ALONE).is_err() {
@@ -467,6 +505,7 @@ fn telemetry_cleanup_does_not_need_the_global_instance() {
     assert_eq!(recorded(), 0);
 }
 
+#[cfg(feature = "parity")]
 #[test]
 fn a_handoff_keeps_history_by_default() {
     let config = workflow_aliases::HandoffConfig {
@@ -561,8 +600,11 @@ fn enums_are_displayed_as_in_json() {
         &[G::Stop, G::Retry, G::Warn, G::Skip, G::Fallback],
         &["stop", "retry", "warn", "skip", "fallback"],
     );
-    use extras::Provider as P;
-    check(&[P::OpenAI, P::Gemini, P::LiteLLM], &["openai", "gemini", "litellm"]);
+    #[cfg(feature = "parity")]
+    {
+        use extras::Provider as P;
+        check(&[P::OpenAI, P::Gemini, P::LiteLLM], &["openai", "gemini", "litellm"]);
+    }
 }
 
 fn map(value: Value) -> HashMap<String, Value> {

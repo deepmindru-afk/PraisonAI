@@ -2,11 +2,42 @@
 
 For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
-## Unreleased
+## [0.7.0] - Unreleased
 
-- **Breaking:** Upgraded `reqwest` from `0.12` to `0.13` (`Error::Http` and `JobsError::Transport` now wrap `reqwest 0.13`'s `Error`), aligning with `rmcp 3.x` and the modern Rust AI ecosystem and switching TLS verification to `rustls-platform-verifier` (OS trust store; minimal Linux containers need `ca-certificates` even for plain `http://` client construction). Deduplicated `base64` to `0.23`.
-- **Breaking:** `Error::Yaml` now wraps `String` (with `Error::yaml(...)`) instead of `serde_yaml::Error`, and the YAML backend moved from deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust `serde-saphyr` 3.x (YAML 1.2 with alias-bomb DoS budgets and snippet-free error formatting; raises MSRV to Rust 1.89).
-- **Breaking:** `PRAISON_COLORS` and the preset statics in `praisonai::presets` now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy` (and `PARITY_AUTONOMY_PRESETS` uses `std::sync::LazyLock` instead of `lazy_static`), removing both `once_cell` and `lazy_static` from direct dependencies. Regular deref access is unchanged.
+### Breaking Changes (Uniform Extension Contract)
+
+- **Uniform async/`&self` extension traits & universal `Arc<T>` blanket impls (#9295):** `MemoryAdapter` (`store_short_term`, `store_turn`, `clear_short_term`), `SessionStore` (all methods now `async fn` with `&self`), `SandboxProtocol` (`start`, `stop`, `cleanup`, `reset`), `VectorStoreProtocol`, `KnowledgeStoreProtocol`, `RetrieverProtocol`, `RerankerProtocol`, `TraceExporter`, `ContextTraceSinkProtocol`, `Evaluator`, and `Memory` methods now take `&self` and use `async fn` where I/O-bound, with blanket `impl<T: Trait + ?Sized> Trait for Arc<T>` across all core extension traits (`Tool`, `LlmProvider`, `EmbeddingProvider`, `MemoryAdapter`, `SessionStore`, `Guardrail`, `AsyncGuardrail`, `StreamCallback`, `AsyncStreamCallback`, `TraceExporter`, `ContextTraceSinkProtocol`, `ConditionProtocol`, `RoutingConditionProtocol`, `VectorStoreProtocol`, `KnowledgeStoreProtocol`, `RetrieverProtocol`, `RerankerProtocol`, `SandboxProtocol`, `Evaluator`).
+- **Sealed evolving public types with `#[non_exhaustive]` (#9299):** Core response, request, usage, message, tool, session, config, and event structs (`Message`, `ToolCall`, `ToolCallFunction`, `LlmResponse`, `Usage`, `RunOutput`, `ToolCallRecord`, `AgentEvent`, `LlmEvent`, `HandoffConfig`, `HandoffInputData`, `HandoffResult`, `HookInput`, `HookResult`, `GuardrailResult`, `SessionData`, `SessionMessage`, `TaskOutput`, and siblings) are now marked `#[non_exhaustive]`; construct them with their constructors/builders and `..Default::default()`.
+- **Opt-in `parity` feature (`default = []`):** Python-parity shim modules (`praisonai::parity` and duplicate shadow traits in `praisonai::protocols`) and their crate-root re-exports are now gated behind `feature = "parity"` so the default crate surface exposes one canonical trait per concern (`Tool`, `LlmProvider`, `MemoryAdapter`, `Agent`, etc.). Enable `features = ["parity"]` in `Cargo.toml` if you rely on `parity::*` or `protocols::*` exports.
+- **`HandoffError` moved to `praisonai::handoff`:** `HandoffError` now lives in `praisonai::handoff::HandoffError` and is unconditionally re-exported at the crate root (`praisonai::HandoffError`); `praisonai::parity::extras::HandoffError` re-exports it when `feature = "parity"` is enabled.
+- **HTTP client upgraded to `reqwest` 0.13 (#9191):** `Error::Http` and `JobsError::Transport` now wrap `reqwest 0.13`'s `Error`, aligning with `rmcp 3.x` and switching TLS verification to `rustls-platform-verifier` (OS trust store; minimal Linux containers need `ca-certificates` even for plain `http://` client construction). Deduplicated `base64` to `0.23`.
+- **Pure-Rust YAML 1.2 backend (#9190, #9192):** `Error::Yaml` now wraps `String` (with `Error::yaml(...)`) instead of `serde_yaml::Error`, and YAML parsing moved from deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust `serde-saphyr` 3.x (YAML 1.2 with alias-bomb DoS budgets and snippet-free error formatting; raises MSRV to Rust 1.89).
+- **Standard-library `LazyLock` statics (#9175, #9189):** `PRAISON_COLORS`, the preset statics in `praisonai::presets`, and `PARITY_AUTONOMY_PRESETS` now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy` / `lazy_static`, removing both crates from direct dependencies. Regular deref access is unchanged.
+
+### Added
+
+- **Cache & reasoning usage tokens (#9299):** `Usage` now tracks `cache_read_tokens`, `cache_write_tokens`, and `reasoning_tokens` across OpenAI Chat Completions, OpenAI Responses, Anthropic, and Gemini providers, with additive aggregation across multi-step runs and builder helpers on `LlmResponse`.
+- **Task workflow execution & control flow (#9215):** Implemented `TaskType::Decision`, `TaskType::Loop`, and `AgentTeam::execute_tasks` for structured multi-step task pipelines.
+- **Skill tool restrictions (#9213):** Enforced `SkillProperties::allowed_tools` through Agent Controls so skill-scoped runs only invoke permitted tools.
+- **RAG, reranking & context monitoring (#9214):** Wired lexical reranking, semantic chunking, fail-fast `ContextAgent` strategies, and context budget monitoring.
+- **Failover rate-limit enforcement (#9011):** Enforced `AuthProfile` `rate_limit_rpm` and `rate_limit_tpm` sliding windows in `FailoverManager` / `FailoverProvider`.
+- **Session auto-persistence (#9177):** Wired `SessionStore` auto-persistence into `AgentBuilder::session_store` and `praisonai-cli chat --session`.
+- **Python-style YAML workflows & hierarchical manager in CLI (#9178, #9187):** `praisonai-rust run` now accepts name-keyed `agents:` mappings and executes `process: hierarchical` with `manager:` through `AgentTeam`.
+
+### Fixed
+
+- **Agent loop, streaming, controls, tasks & CLI guards (#9265):** Fixed session persistence edge cases, streaming/control interactions, `Task` validation, and CLI parallel/model guardrails.
+- **Anthropic & Gemini wire fidelity (#9255):** Fixed Anthropic `signature_delta` appending during streaming, leading-assistant message truncation, and Gemini empty usage handling.
+- **MCP HTTP & server hardening (#9264):** Hardened the MCP HTTP SSE reader, client tool caching, and `MCPServer` JSON-RPC batch/concurrency safety.
+- **Session & guardrail hardening (#9186, #9187):** Made `FileSessionStore` writes atomic, restored `PatternGuardrail` compatibility, and hardened `chat --session`.
+- **YAML 1.2 error formatting & config parity (#9192):** Improved user-facing YAML error messages and matched YAML 1.2 leading-zero and config parsing parity.
+- **Cancellation safety (#9295):** Preserved cancellation safety in `Agent::clear_memory` and session `ensure_loaded`.
+
+### Changed / Packaging
+
+- **Decoupled internal parity helpers & MSRV 1.89 CI (#9288):** Moved config loader (`praisonai::config::loader`), embedding helpers, and preset utilities out of `parity/` into core modules, removed `praisonai-cli`'s dependency on `parity`, tightened `Cargo.toml` `exclude` lists, and added an MSRV 1.89 CI job.
+- **Dual-feature CI matrix:** `.github/workflows/praisonai-rust-tests.yml` now runs `cargo test` and `cargo clippy` for both default (lean) features and `--all-features`, and checks MSRV 1.89 with `--all-features`.
+- **Performance & dependency hygiene (#9170, #9171, #9172, #9173, #9175, #9176):** Added a direct JSON serialization fast path for OpenAI Chat Completions, trimmed `tokio` to explicit per-crate features, deferred Tokio runtime init in `praisonai-cli` until after argument parsing, cached `PatternGuardrail` regexes and `ToolRegistry` definitions, eliminated double-boxed tools, removed `Vec::remove(0)` in hot paths, dropped unused `syn/extra-traits`, and added `-D clippy::await_holding_lock` to CI.
 
 ## 0.6.0
 

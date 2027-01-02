@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Core library
-praisonai = { path = "../praisonai", version = "0.6.0" }
+praisonai = { path = "../praisonai", version = "0.7.0" }
 
 # Async runtime
 tokio = { workspace = true, features = [

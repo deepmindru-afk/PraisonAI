@@ -49,8 +49,10 @@ jobs:
           # Pull requests read main's cache. One saved by a pull request is seen by
           # nobody else, takes up to 20 s to upload and pushes other caches out.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Tests
+      - name: Tests (default features)
         run: cargo test --workspace --no-fail-fast --locked
+      - name: Tests (all features)
+        run: cargo test --workspace --all-features --no-fail-fast --locked
 
   clippy:
     name: cargo clippy
@@ -68,8 +70,10 @@ jobs:
         with:
           workspaces: src/praisonai-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy
+      - name: Clippy (default features)
         run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings -D clippy::await_holding_lock
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features --no-deps -- -D warnings -D clippy::await_holding_lock
 
   msrv:
     name: cargo check (MSRV 1.89)
@@ -88,4 +92,6 @@ jobs:
           workspaces: src/praisonai-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: MSRV check
-        run: cargo check --locked --workspace --all-targets
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked --workspace --all-targets --all-features

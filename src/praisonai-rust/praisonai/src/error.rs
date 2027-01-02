@@ -232,7 +232,7 @@ pub enum Error {
 
     /// A handoff between agents was refused or did not finish in time.
     #[error("Handoff error: {0}")]
-    Handoff(#[from] crate::parity::HandoffError),
+    Handoff(#[from] crate::handoff::HandoffError),
 
     /// Configuration errors
     #[error("Config error: {0}")]
@@ -347,7 +347,7 @@ impl Error {
     /// The refusal or timeout of a handoff behind this error, looking through
     /// added context, through what the target had done, and through a workflow in
     /// which one agent failed.
-    pub fn handoff_error(&self) -> Option<&crate::parity::HandoffError> {
+    pub fn handoff_error(&self) -> Option<&crate::handoff::HandoffError> {
         match self {
             Self::Handoff(error) => Some(error),
             Self::AgentFailures(f) => Self::only_agent_failure(f)?.handoff_error(),
@@ -396,7 +396,7 @@ impl Error {
     }
 
     /// A handoff that failed for another reason than those of
-    /// [`HandoffError`](crate::parity::HandoffError), as [`Error::Workflow`].
+    /// [`HandoffError`](crate::handoff::HandoffError), as [`Error::Workflow`].
     pub fn handoff(msg: impl Into<String>) -> Self {
         Self::Workflow(format!("Handoff error: {}", msg.into()))
     }
