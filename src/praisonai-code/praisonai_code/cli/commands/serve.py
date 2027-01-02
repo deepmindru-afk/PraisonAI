@@ -490,6 +490,8 @@ def serve_ui_gateway(
     """Start integrated UI-Gateway (Pattern C) - aiui with backend bridges.
     
     Combines PraisonAI host integration with AIUIGateway for unified dashboard + chat.
+    A --host other than loopback needs GATEWAY_AUTH_TOKEN. Open the page once
+    with ?token=<token>.
     
     Examples:
         praisonai serve ui-gateway
