@@ -5,7 +5,7 @@
 import { Agent } from '../../agent';
 import { isSuspended } from '../../agent/run-suspended';
 import * as fs from 'fs';
-import { parseYamlDocument } from '../../workflows/yaml-parser';
+import { checkFileModelAddresses, parseYamlDocument } from '../../workflows/yaml-parser';
 import { resolveConfig } from '../config/resolve';
 import { printSuccess, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -44,13 +44,14 @@ function parseAgentFile(file: string): any {
 }
 
 /** The agent that a YAML or JSON file describes: those keys, `llm` or `model`, and `tools`. */
-function readAgentFile(file: string) {
+function readAgentFile(file: string, model?: string) {
   if (!fs.existsSync(file)) throw new Error(`Agent file not found: ${file}`);
   const data = parseAgentFile(file);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${file} does not describe an agent`);
   const known = [...TEXT_KEYS, 'llm', 'model', 'tools'] as string[];
   const unknown = Object.keys(data).filter((key) => !known.includes(key));
   if (unknown.length > 0) throw new Error(`${file}: unknown key ${unknown.join(', ')}. An agent file has ${known.join(', ')}.`);
+  if (model == null) checkFileModelAddresses(data); // --model replaces the settings in the file
   const texts: Partial<Record<(typeof TEXT_KEYS)[number], string>> = {};
   for (const key of TEXT_KEYS) if (data[key] != null) texts[key] = String(data[key]);
   if (!texts.instructions && !texts.role && !texts.goal) throw new Error(`${file} needs instructions, or a role and a goal`);
@@ -118,7 +119,7 @@ export async function execute(args: string[], options: RunOptions): Promise<void
   let extras: AgentExtras | undefined;
   let agent: Agent | undefined;
   try {
-    const file = options.agent ? readAgentFile(options.agent) : undefined;
+    const file = options.agent ? readAgentFile(options.agent, options.model) : undefined;
     // Resolve config with precedence
     const config = resolveConfig({
       configPath: options.config,

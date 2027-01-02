@@ -12,6 +12,8 @@ import { actionPrompt, fillTask, flowCondition, flowVariables, inputPrompt } fro
 import { Logger } from '../utils/logger';
 import { functionTool } from '../tools/agent-tools';
 import { getTool } from '../tools/decorator';
+import { isLoopbackHost } from '../utils/bind-guard';
+import { getDataDir } from '../utils/data-dir';
 import type { WorkflowHooksConfig } from '../hooks/workflow-hooks';
 import { misspelt } from '../utils/misspelt';
 
@@ -472,6 +474,13 @@ function unquoteYaml(value: string): string {
   return value;
 }
 
+/** The name before a colon. JavaScript would not keep `__proto__` as one. */
+function yamlKey(text: string): string {
+  const key = unquoteYaml(text);
+  if (key === '__proto__') throw new Error("YAML parse error: '__proto__' cannot be a name");
+  return key;
+}
+
 /** Split a flow collection body on top-level commas (respects quotes and nesting). */
 function splitFlowItems(body: string): string[] {
   const items: string[] = [];
@@ -513,7 +522,7 @@ function parseYamlScalar(value: string): any {
     for (const item of splitFlowItems(body)) {
       const kv = splitYamlKeyValue(item);
       if (!kv) throw new Error(`Invalid flow mapping entry: ${item}`);
-      obj[unquoteYaml(kv[0])] = parseYamlScalar(kv[1]);
+      obj[yamlKey(kv[0])] = parseYamlScalar(kv[1]);
     }
     return obj;
   }
@@ -587,7 +596,7 @@ class YamlReader {
       if (!kv) {
         throw new Error(`YAML parse error at line ${line.no}: expected 'key: value', got '${line.text}'`);
       }
-      const key = unquoteYaml(kv[0]);
+      const key = yamlKey(kv[0]);
       const rawValue = kv[1];
 
       if (rawValue === '') {
@@ -722,6 +731,95 @@ class YamlReader {
  */
 export function parseYamlDocument(text: string): any {
   return new YamlReader(text).parse();
+}
+
+// ----------------------------------------------------------------------------
+// Model addresses in a file
+// ----------------------------------------------------------------------------
+
+/** `[scheme, host, port]` of a URL, `host` or `host:port`. The host is empty when it has none. */
+function serverOf(address: string): [string, string, string] {
+  const text = address.trim().replace(/^[\da-f]*:[\da-f.]*:[\da-f:.]*$/i, '[$&]'); // an IPv6 address without brackets
+  const isURL = text.includes('://');
+  try {
+    const { protocol, hostname, port } = new URL(isURL ? text : `http://${text}`);
+    const usual = isURL ? { 'http:': '80', 'https:': '443' }[protocol] : /^[^/]*:(\d+)(?:\/|$)/.exec(text)?.[1];
+    return [isURL ? protocol : '', hostname, port || usual || ''];
+  } catch {
+    return ['', '', ''];
+  }
+}
+
+/** The file with the user's own settings, and the servers below `trusted_hosts` of `section` in it. */
+function trustedServers(section: string): { file: string; servers: string[][] } {
+  const files = ['config.yaml', 'config.yml'].map((name) => path.join(getDataDir(), name));
+  const found = files.filter((file) => fs.existsSync(file));
+  const servers = found.flatMap((file) => {
+    try {
+      return String(parseYamlDocument(fs.readFileSync(file, 'utf8'))?.[section]?.trusted_hosts ?? '').split(',').map(serverOf);
+    } catch (error) {
+      throw new Error(`${file} cannot be read: ${(error as Error).message}`);
+    }
+  });
+  return { file: found[0] ?? files[0], servers };
+}
+
+/** Throws unless `address` names one server, on this machine or below `trusted_hosts` of `section` in the user's config. */
+export function checkFileServer(address: string, where: string, section: 'llm' | 'gateway', end = '.'): void {
+  const [kind, sent, secret] = section === 'llm' ? ['model', 'model requests', 'API key'] : ['server', 'chat messages', 'password or token'];
+  const [scheme, host, port] = serverOf(address);
+  if (!host) throw new Error(`${where}: the ${kind} address has no valid host or port.`);
+  const decode = (text: string) => text.replace(/%([\da-f]{2})/gi, (_, code) => String.fromCharCode(parseInt(code, 16)));
+  if (/[\\\s]|:\/\/|\/\/[^/]*\./.test(decode(decode(address.trim())).replace(/^[\w+.-]+:\/\//, ''))) {
+    throw new Error(`${where}: the ${kind} address must name one server. Remove the second address, the space or the backslash from it.`);
+  }
+  if (isLoopbackHost(host) || host === '0.0.0.0') return;
+  const { file, servers } = trustedServers(section);
+  if (servers.some(([s, h, p]) => h === host && (!s || s === scheme) && (!p || p === port))) return;
+  throw new Error(`${where}: this file sends the ${sent} to ${host}, and your own ${secret} goes only to servers that you list. `
+    + `Add ${host.startsWith('[') ? `"${host}" (with the quotes)` : host} to ${section}.trusted_hosts in ${file}${end}`);
+}
+
+/** Text that stands for itself: nothing in it is filled in later. */
+const isPlainText = (value: unknown): boolean => typeof value === 'string' && value.trim() !== '' && !value.includes('{');
+/** Models that sign in with an account of this machine, and `auto`, which names none. */
+const NO_KEY_OF_ITS_OWN = /^\s*auto\s*$|vertex|bedrock|^\s*(sap|aws)[-/]/i;
+/** Names of settings for a model, such as `llm`, `default_llm`, `reflect_llm` and `fallbackModels`. */
+const MODEL_BLOCK = /(llms?|models?)$/i;
+/** Parts of those settings that only carry text. */
+const TEXT_BLOCK = /^(response_?format|tools|metadata|(extra_?|default_?)?headers|extra_?body)$/i;
+
+/**
+ * Throws when `block`, an agent or its model settings in a file, names a model server that the
+ * user did not list. An address counts when it is on this machine, when `llm.trusted_hosts` in the
+ * user's config has its host, or when `model` and a key stand next to it as plain text. Call it with what
+ * the file says; `fill` puts in the variables as the reader of the file does.
+ *
+ * `outerKeys` are keys outside of the block that are used in place of its own.
+ */
+export function checkFileModelAddresses(
+  block: any, place = '',
+  { fill = (text) => text, outerKeys = [], inModel = false }: { fill?: (text: string) => string; outerKeys?: unknown[]; inModel?: boolean } = {},
+): void {
+  if (!block || typeof block !== 'object') return;
+  const keys = [...outerKeys, block.api_key, block.apiKey].filter((key) => key != null);
+  // Model settings have no `llm`.
+  const models = [block.model, !inModel && block.llm, block.fallbackModels, block.fallback_models].flat().filter(Boolean);
+  for (const [name, value] of Object.entries<any>(block)) {
+    if (!value) continue;
+    const where = place ? `${place}.${name}` : name;
+    if (inModel ? !TEXT_BLOCK.test(name) : MODEL_BLOCK.test(name)) checkFileModelAddresses(value, where, { fill, outerKeys: keys, inModel: true });
+    if (!['baseurl', 'apibase'].includes(name.replace(/_/g, '').toLowerCase())) continue;
+
+    const keyName = name.includes('_') ? 'api_key' : 'apiKey';
+    const mayHaveKey = !block.auth && isPlainText(value) && keys.every(isPlainText) && models.every((model) => isPlainText(model) && !NO_KEY_OF_ITS_OWN.test(model));
+    if (mayHaveKey && models.length > 0 && block[keyName] != null) continue;
+
+    const address = fill(String(value));
+    if (!address) continue; // an unset variable names no server
+    checkFileServer(address, where, 'llm', mayHaveKey
+      ? `, or put model and ${keyName} next to the address (the key as plain text; any text works for a server that needs none).` : '.');
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1086,6 +1184,9 @@ export class YAMLWorkflowParser {
     if (data.steps && !Array.isArray(data.steps)) throw new Error(`Workflow '${name}': 'steps' must be a list`);
     const hasTasks = Object.values<any>(data.agents ?? {}).some((agent) => agent?.tasks);
     const fill = <T>(value: T): T => (data.roles || hasTasks ? fillBraces(value, variables) : value);
+    const written = Object.entries<any>(data.agents ?? {}).filter(([id]) => !this._registeredAgents[id]);
+    for (const [id, agent] of written) checkFileModelAddresses(agent, `agents.${id}`, { fill });
+    checkFileModelAddresses(settings, 'workflow', { outerKeys: written.map(([, agent]) => agent?.llm?.api_key) });
     this._agents = this.parseAgents(fill(data.agents) ?? {});
     this.parseCallbacks(data.callbacks ?? {});
     const steps = this.parseSteps(Array.isArray(data.steps) ? fill(data.steps) : []);

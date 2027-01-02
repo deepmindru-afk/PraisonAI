@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { evaluateWorkflowCondition, substituteWorkflowVariables, type FlowPause } from '../../workflows/patterns';
-import { parseYamlDocument } from '../../workflows/yaml-parser';
+import { checkFileModelAddresses, parseYamlDocument } from '../../workflows/yaml-parser';
 import type { StepCacheProtocol } from '../../workflows/step-cache';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { resolveConfig } from '../config/resolve';
@@ -263,6 +263,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
     // or a step referencing an agent the block never declares, is a wrong-schema
     // file -- flag it rather than silently running with the generic fallback.
     const declaredAgents = workflow.agents || {};
+    if (!isFlow) for (const [id, agent] of Object.entries(declaredAgents)) checkFileModelAddresses(agent, `agents.${id}`);
     if (Object.keys(declaredAgents).length) {
       for (const step of steps) {
         if (step.agent && !(step.agent in declaredAgents)) {

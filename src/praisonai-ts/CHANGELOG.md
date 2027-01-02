@@ -4,6 +4,13 @@ What changed in each release of the `praisonai` npm package.
 
 ## 1.18.0 (unreleased)
 
+- **Changed:** a workflow, agent or gateway file that names a model server on another machine needs its host in
+  `llm.trusted_hosts` in `~/.praisonai/config.yaml`, or `model` and a plain-text `api_key` next to the address.
+  Servers on this machine need nothing.
+- **Changed:** in a gateway file that is not in your PraisonAI folder or one folder below it, a channel's `api_url`
+  on another machine needs its host in `gateway.trusted_hosts` (the platforms' usual addresses need nothing).
+  `${NAME}` is not filled into `api_url`, and into `webhook_url` only as the whole address or the whole host. With
+  `${NAME}` elsewhere than in tokens and passwords, a key in the file is not enough for a model server.
 - `AgentFlow.step(name, agent)` runs the agent; it threw before.
 - Fixed: a workflow step waits for an async `qualityCheck`; before, such a check always passed.
 - Fixed: a `RouterAgent`'s paid structured answer counts toward budgets even when the fallback model then fails.

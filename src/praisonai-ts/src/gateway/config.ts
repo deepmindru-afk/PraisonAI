@@ -22,6 +22,7 @@ import { Bot, listBotPlatforms } from '../bots';
 import { approversOf } from '../bots/approvals';
 import type { BotAgent } from '../bots/chat-bot';
 import type { UnknownUserPolicy } from '../bots/config';
+import { isOwnFile } from '../utils/data-dir';
 import { misspelt } from '../utils/misspelt';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
@@ -466,6 +467,46 @@ function readHooks(config: Fields, reader: Reader, sources: Fields): GatewayHook
   });
 }
 
+/** Settings below `channels:`, `gateway:` and `hooks:` that no model is told. */
+const NOT_TOLD = ['token', 'app_token', 'verify_token', 'app_secret', 'signing_secret', 'auth_token', 'auth_scopes', 'secret', 'auth', 'password', 'phone_number_id'];
+/** The addresses that the bots use without `api_url`, in any version. */
+const USUAL_API = /^https:\/\/(api\.telegram\.org|slack\.com\/api|discord\.com\/api(\/v\d+)?|graph\.facebook\.com(\/v\d+\.\d+)?)\/?$/;
+/** `${NAME}` as the whole address or the whole host. */
+const HOST_FROM_ENV = /^(https?:\/\/)?\$\{[^}]*\}(:\d+)?(\/[^$]*)?$/;
+
+/**
+ * The model and chat servers of a gateway file that is not in the user's own folder,
+ * checked in what the file says, before `${NAME}` is filled in.
+ */
+async function checkAddresses(raw: Fields, reader: Reader): Promise<void> {
+  const { checkFileModelAddresses, checkFileServer } = await import('../workflows/yaml-parser');
+  const fill = (text: string) => reader.fill(text);
+  // Where `${NAME}` can be part of what a model is told, a key in the file is not enough (Python parity).
+  const filled = Object.entries(raw).some(([part, value]) => part !== 'mcp_servers' && JSON.stringify(value,
+    ['channels', 'gateway', 'hooks'].includes(part) ? (key, one) => (NOT_TOLD.includes(key) ? undefined : one) : undefined)?.includes('${'));
+  const outerKeys = filled ? ['${}'] : [];
+  const agents = Object.entries<any>(isMap(raw.agents) ? raw.agents : {});
+  checkFileModelAddresses(raw.agent, 'agent', { fill, outerKeys });
+  for (const [id, agent] of agents) checkFileModelAddresses(agent, `agents.${id}`, { fill, outerKeys });
+  // The model under `provider:` is used with the keys of the agents.
+  checkFileModelAddresses(raw.provider, 'provider', { fill, outerKeys: [...outerKeys, ...[raw.agent, ...agents.map(([, agent]) => agent)].map((agent) => agent?.api_key)] });
+
+  for (const [name, channel] of Object.entries<any>(isMap(raw.channels) ? raw.channels : {})) {
+    const on = channel?.enabled;
+    if (on !== undefined && !reader.flag(on) && !String(on).includes('${')) continue; // it is not started
+    const place = `channels.${name}`;
+    const [api, webhook] = ['api_url', 'webhook_url'].map((field) => {
+      const value = channel?.[field] || '';
+      if (typeof value === 'object') throw new Error(`${place}.${field} must be one address, as text.`);
+      return String(value);
+    });
+    if (api.includes('${')) throw new Error(`${place}.api_url: write the server address as plain text. A variable is not filled in here, and a server on another machine needs its host in gateway.trusted_hosts.`);
+    if (api && !USUAL_API.test(api)) checkFileServer(api, `${place}.api_url`, 'gateway');
+    // The bot's own public address: its host needs no entry.
+    if (webhook.includes('${') && !HOST_FROM_ENV.test(webhook)) throw new Error(`${place}.webhook_url: write the server address as plain text. A variable can only be the whole address or the whole host.`);
+  }
+}
+
 /**
  * Read a `gateway.yaml`, or the same settings as an object, without starting
  * anything. Throws when the file cannot be used.
@@ -479,6 +520,7 @@ export async function readGatewayConfig(source: string | Record<string, unknown>
       options.onFile?.(path);
     })
     : { raw: source, directory: undefined };
+  if (typeof source === 'string' && !isOwnFile(source)) await checkAddresses(raw, reader);
   const config: Fields = reader.fill(raw);
 
   for (const field of ['platforms', 'platform']) {

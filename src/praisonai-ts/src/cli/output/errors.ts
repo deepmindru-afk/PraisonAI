@@ -70,6 +70,10 @@ export function normalizeError(error: unknown): CLIError {
     // Try to categorize common errors
     const message = error.message.toLowerCase();
     
+    if (message.includes('trusted_hosts') || message.includes(': the model address ')) {
+      return createError(ERROR_CODES.CONFIG_PARSE_ERROR, error.message, EXIT_CODES.CONFIG_ERROR);
+    }
+
     if (/api[ _]?key/.test(message) || message.includes('unauthorized') || message.includes('401')) {
       return createError(ERROR_CODES.MISSING_API_KEY, error.message, EXIT_CODES.AUTH_ERROR);
     }
