@@ -148,4 +148,6 @@ class TestDeliveryPathWiring:
 
         source = inspect.getsource(TelegramBot.start)
         assert "pop_last_presentation" in source
-        assert "render_presentation" in source
+        # start() sends it through the helper that remembers who was asked.
+        assert "_send_question_card" in source
+        assert "render_presentation" in inspect.getsource(TelegramBot._send_question_card)
