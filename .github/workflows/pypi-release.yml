@@ -391,30 +391,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_agents != true &&
           steps.pypi_exists.outputs.skip_agents != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonaiagents"
-          VERSION="${{ steps.versions.outputs.agents_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonaiagents "${{ steps.versions.outputs.agents_version }}"
 
       # The small packages use what this praisonaiagents release adds, so an
       # upgrade of one of them must not keep an older core. The wrapper gets
@@ -453,30 +430,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_code != true &&
           steps.pypi_exists.outputs.skip_code != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-code"
-          VERSION="${{ steps.versions.outputs.code_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-code "${{ steps.versions.outputs.code_version }}"
 
       - name: Publish praisonai-bot
         if: >-
@@ -503,30 +457,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_bot != true &&
           steps.pypi_exists.outputs.skip_bot != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-bot"
-          VERSION="${{ steps.versions.outputs.bot_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-bot "${{ steps.versions.outputs.bot_version }}"
 
       - name: Publish praisonai-train
         if: >-
@@ -553,30 +484,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_train != true &&
           steps.pypi_exists.outputs.skip_train != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-train"
-          VERSION="${{ steps.versions.outputs.train_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-train "${{ steps.versions.outputs.train_version }}"
 
       - name: Publish praisonai-browser
         if: >-
@@ -603,30 +511,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_browser != true &&
           steps.pypi_exists.outputs.skip_browser != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-browser"
-          VERSION="${{ steps.versions.outputs.browser_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-browser "${{ steps.versions.outputs.browser_version }}"
 
       - name: Publish praisonai-mcp
         if: >-
@@ -653,30 +538,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_mcp != true &&
           steps.pypi_exists.outputs.skip_mcp != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-mcp"
-          VERSION="${{ steps.versions.outputs.mcp_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-mcp "${{ steps.versions.outputs.mcp_version }}"
 
       - name: Publish praisonai-sandbox
         if: >-
@@ -703,30 +565,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_sandbox != true &&
           steps.pypi_exists.outputs.skip_sandbox != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-sandbox"
-          VERSION="${{ steps.versions.outputs.sandbox_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-sandbox "${{ steps.versions.outputs.sandbox_version }}"
 
       - name: Publish praisonai-deploy
         if: >-
@@ -753,30 +592,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_deploy != true &&
           steps.pypi_exists.outputs.skip_deploy != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai-deploy"
-          VERSION="${{ steps.versions.outputs.deploy_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai-deploy "${{ steps.versions.outputs.deploy_version }}"
 
       # All per-package version bumps are still uncommitted at this point: the
       # wrapper release below stages every one of them (bump_and_release.py's
@@ -844,30 +660,7 @@ jobs:
           inputs.dry_run != true &&
           inputs.skip_wrapper != true &&
           steps.pypi_exists.outputs.skip_wrapper != 'true'
-        run: |
-          set -euo pipefail
-          PACKAGE="praisonai"
-          VERSION="${{ steps.versions.outputs.wrapper_version }}"
-          MAX_WAIT=600
-          INTERVAL=30
-          START=$(date +%s)
-
-          while true; do
-            # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
-                 jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
-              echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
-              exit 0
-            fi
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "❌ Timeout waiting for ${PACKAGE}==${VERSION} on PyPI"
-              exit 1
-            fi
-            echo "⏳ Waiting for ${PACKAGE}==${VERSION} ($(( MAX_WAIT - ELAPSED ))s remaining...)"
-            sleep "$INTERVAL"
-          done
+        run: bash .github/scripts/wait-for-pypi.sh praisonai "${{ steps.versions.outputs.wrapper_version }}"
 
       # The registry checks that the PyPI release exists, so this runs after
       # the wait. A registry outage must not fail a release that already shipped.
