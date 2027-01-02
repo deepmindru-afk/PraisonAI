@@ -779,3 +779,106 @@ class TestPollManagerDurability:
         resp = await ack(req)
         assert json.loads(bytes(resp.body)) == {"ok": True}
         assert await delivery_mgr.get_unacknowledged("c1") == []
+
+
+# ---------------------------------------------------------------------------
+# Published events are tracked and repeated (Issue #6935)
+# ---------------------------------------------------------------------------
+
+class TestPublishedDelivery:
+    @pytest.fixture
+    def gateway(self):
+        from praisonai_bot.gateway.push_channels import ChannelManager
+        from praisonai_bot.gateway.push_delivery import DeliveryGuaranteeManager
+
+        gw = MockGateway()
+        gw._channel_mgr = ChannelManager(gw)
+        gw._delivery_mgr = DeliveryGuaranteeManager(
+            gw, DeliveryConfig(ack_timeout=0, store_backend="memory"),
+        )
+        gw._channel_mgr.add_channel("alerts")
+        for client_id in ("c1", "c2"):
+            gw._channel_mgr.subscribe_client(client_id, "alerts")
+        return gw
+
+    async def _publish(self, gateway):
+        event = GatewayEvent(type=EventType.CHANNEL_MESSAGE, data={})
+        await gateway._channel_mgr.publish_to_channel("alerts", event)
+        gateway._sent.clear()
+        return event
+
+    @pytest.mark.asyncio
+    async def test_each_recipient_is_tracked_before_the_send(self, gateway):
+        pending_at_send = {}
+
+        async def send(client_id, data):
+            pending_at_send[client_id] = await gateway._delivery_mgr.get_unacknowledged(client_id)
+            return True
+
+        gateway._send_to_client = send
+        event = await self._publish(gateway)
+
+        for client_id in ("c1", "c2"):
+            (tracked,) = pending_at_send[client_id]
+            assert (tracked.event_id, tracked.target) == (event.event_id, "alerts")
+        assert event.target is None  # the caller's event is not changed
+
+    @pytest.mark.asyncio
+    async def test_repeated_frame_names_its_channel(self, gateway):
+        await self._publish(gateway)
+
+        assert await gateway._delivery_mgr.retry_unacknowledged("c1") == 1
+        with patch(
+            "praisonai_bot.gateway.push_delivery.asyncio.sleep",
+            side_effect=[None, asyncio.CancelledError],
+        ):
+            await gateway._delivery_mgr._run_sweeper()
+
+        assert len(gateway._sent) == 3
+        assert [payload["channel"] for _, payload in gateway._sent] == ["alerts"] * 3
+
+    @pytest.mark.asyncio
+    async def test_polled_repeat_names_its_channel(self, gateway):
+        from praisonai_bot.gateway.push_polling import PollManager
+
+        await self._publish(gateway)
+        poll = PollManager(gateway, PollingConfig(long_poll_timeout=0))
+        token = poll.register_client(client_id="c1")["poll_token"]
+
+        (message,) = await poll.poll_messages(token, timeout=0)
+        assert message["channel"] == "alerts"
+
+    @pytest.mark.asyncio
+    async def test_no_repeat_after_an_ack(self, gateway):
+        event = await self._publish(gateway)
+        await gateway._delivery_mgr.acknowledge("c1", event.event_id)
+
+        assert await gateway._delivery_mgr.retry_unacknowledged("c1") == 0
+        assert await gateway._delivery_mgr.retry_unacknowledged("c2") == 1
+        assert [client_id for client_id, _ in gateway._sent] == ["c2"]
+
+    @pytest.mark.asyncio
+    async def test_a_client_removed_while_its_event_is_stored_stays_removed(self, gateway):
+        delivery = gateway._delivery_mgr
+
+        async def leave(event, client_id=None):
+            delivery.remove_client(client_id)
+
+        delivery.store_message = leave
+        await self._publish(gateway)
+
+        assert await delivery.get_unacknowledged("c1") == []
+
+
+def test_dead_letter_count(tmp_path):
+    from praisonai_bot.gateway.push_delivery import SqlitePushStore
+
+    store = SqlitePushStore(tmp_path / "push.sqlite")
+    for client_id in ("c1", "c2", "c3"):
+        store.put("e1", {}, time.time(), client_id)
+    assert store.dead_letter_count() == 0
+
+    store.mark_dead_letter("e1", "c1")
+    store.mark_dead_letter("e1", "c2")
+
+    assert store.dead_letter_count() == 2

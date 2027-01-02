@@ -6,6 +6,7 @@ Implements channel/topic-based push messaging with fan-out delivery.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import time
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
     from .server import WebSocketGateway
 
 logger = logging.getLogger(__name__)
+
+_MAX_CHANNEL_NAME = 256
+# Presence is replaced by the next heartbeat, and a repeat could show a client
+# who left as online, so these are not tracked for redelivery.
+_PRESENCE_EVENTS = (
+    EventType.PRESENCE_JOIN, EventType.PRESENCE_UPDATE, EventType.PRESENCE_LEAVE,
+)
 
 
 class ChannelManager:
@@ -161,6 +169,10 @@ class ChannelManager:
             targets = set(self._channel_subscribers[channel_name])
 
         exclude_set = set(exclude) if exclude else set()
+        event = dataclasses.replace(event, target=channel_name)
+        delivery_mgr = getattr(self._gateway, "_delivery_mgr", None)
+        if event.type in _PRESENCE_EVENTS:
+            delivery_mgr = None
         event_dict = event.to_dict()
         event_dict["channel"] = channel_name
         sent = 0
@@ -168,6 +180,11 @@ class ChannelManager:
         for cid in targets:
             if cid in exclude_set:
                 continue
+            if delivery_mgr is not None:
+                # An earlier recipient's await may have seen this one leave.
+                if cid not in self.get_subscribers(channel_name):
+                    continue
+                await delivery_mgr.track_delivery(cid, event)
             if await self._gateway._send_to_client(cid, event_dict):
                 sent += 1
 
@@ -193,6 +210,13 @@ class ChannelManager:
         Returns a response dict to send back, or None.
         """
         channel_name = data.get("channel", "")
+        if msg_type != "channel.list" and not (
+            isinstance(channel_name, str) and 0 < len(channel_name) <= _MAX_CHANNEL_NAME
+        ):
+            return {"type": "error", "code": "invalid_frame", "message": "invalid channel"}
+        field = {"channel.create": "metadata", "channel.publish": "data"}.get(msg_type)
+        if field and not isinstance(data.get(field), (dict, type(None))):
+            return {"type": "error", "code": "invalid_frame", "message": f"invalid {field}"}
 
         if msg_type == "channel.create":
             ok = self.add_channel(channel_name, data.get("metadata"))
@@ -209,7 +233,7 @@ class ChannelManager:
         if msg_type == "channel.publish":
             event = GatewayEvent(
                 type=EventType.CHANNEL_MESSAGE,
-                data=data.get("data", {}),
+                data=data.get("data") or {},
                 source=client_id,
             )
             count = await self.publish_to_channel(

@@ -230,3 +230,18 @@ def test_register_gateway_method_and_resolve():
         assert resolve_required_scope(name) == OperatorScope.READ
     finally:
         GATEWAY_METHODS.pop(name, None)
+
+
+@pytest.mark.parametrize("method", [
+    "channel.subscribe", "channel.unsubscribe", "channel.list",
+    "presence.query", "presence.heartbeat", "message_ack", "message_nack",
+])
+def test_push_receiving_methods_need_read(method):
+    assert resolve_required_scope(method) == OperatorScope.READ
+
+
+@pytest.mark.parametrize("method", ["channel.create", "channel.publish"])
+def test_push_producing_methods_need_write(method):
+    assert resolve_required_scope(method) == OperatorScope.WRITE
+    with pytest.raises(GatewayUnauthorized):
+        authorize_method(method, {OperatorScope.READ})

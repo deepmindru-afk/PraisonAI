@@ -7,6 +7,7 @@ Tracks connected clients' online/idle/offline status with background sweeping.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
     from .server import WebSocketGateway
 
 logger = logging.getLogger(__name__)
+
+# What a client may say about itself: other clients are shown both.
+_STATUSES = ("online", "idle", "offline")
+_MAX_METADATA_CHARS = 4096
 
 
 class PresenceManager:
@@ -75,6 +80,8 @@ class PresenceManager:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Set or update a client's presence."""
+        if not self._config.enabled:
+            return
         channel_mgr = getattr(self._gateway, "_channel_mgr", None)
         channels = channel_mgr.get_client_channels(client_id) if channel_mgr else []
 
@@ -158,15 +165,21 @@ class PresenceManager:
     ) -> Optional[Dict[str, Any]]:
         """Handle presence.* message types."""
         if msg_type == "presence.heartbeat":
-            await self.track_presence(
-                client_id,
-                status=data.get("status", "online"),
-                metadata=data.get("metadata"),
-            )
+            status = data.get("status", "online")
+            metadata = data.get("metadata")
+            if status not in _STATUSES or not (
+                metadata is None
+                or isinstance(metadata, dict)
+                and len(json.dumps(metadata)) <= _MAX_METADATA_CHARS
+            ):
+                return {"type": "error", "code": "invalid_frame", "message": "invalid presence"}
+            await self.track_presence(client_id, status=status, metadata=metadata)
             return {"type": "presence.heartbeat_ack", "ok": True}
 
         if msg_type == "presence.query":
             channel = data.get("channel")
+            if not isinstance(channel, (str, type(None))):
+                return {"type": "error", "code": "invalid_frame", "message": "invalid channel"}
             entries = self.get_all_presence(channel)
             return {
                 "type": "presence.list",

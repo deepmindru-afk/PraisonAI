@@ -1489,6 +1489,14 @@ def _typed_config_to_mapping(cfg: MultiChannelGatewayConfig) -> Dict[str, Any]:
     return mapping
 
 
+# Frames of the opt-in push service (``config.push.enabled``).
+_PUSH_FRAMES = (
+    "channel.create", "channel.subscribe", "channel.unsubscribe", "channel.publish",
+    "channel.list", "presence.query", "presence.heartbeat",
+    "message_ack", "message_nack",
+)
+
+
 class WebSocketGateway:
     """WebSocket gateway server for multi-agent coordination.
     
@@ -1893,6 +1901,11 @@ class WebSocketGateway:
         # until ``start()`` launches it (see ``_liveness_loop``).
         self._liveness_task: Optional[asyncio.Task] = None
         self._reaped_connections = 0
+        # Push managers, made by ``_start_push`` only when push is on.
+        self._push_enabled = False
+        self._channel_mgr = None
+        self._presence_mgr = None
+        self._delivery_mgr = None
         
         self._agents: Dict[str, "Agent"] = {}
         # Issue #6004: downstream MCP servers from YAML ``mcp_servers:``, one
@@ -3133,6 +3146,7 @@ class WebSocketGateway:
                 self._client_agents.pop(client_id, None)
                 self._client_auth_generation.pop(client_id, None)
                 self._release_client_session(client_id)
+                await self._forget_push_client(client_id)
                 
                 await self.emit(GatewayEvent(
                     type=EventType.DISCONNECT,
@@ -4093,6 +4107,7 @@ class WebSocketGateway:
             )
         try:
             # Lock cleanup on failure is handled by ``start()``.
+            self._start_push()
             if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
                 self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
             if self._tunnel_provider:
@@ -4123,6 +4138,7 @@ class WebSocketGateway:
                     if own_deadline and not self._managed_shutdown:
                         self._cancel_shutdown_deadline()
             await self._cancel_liveness_task()
+            await self._stop_push()
             await self._cancel_sd_notify_task()
             # #6140: SIGINT/SIGTERM unwinds here without ``stop()``; idempotent.
             await self._stop_outbound_hooks()
@@ -4195,6 +4211,68 @@ class WebSocketGateway:
                 await tunnel.close()
             except Exception as exc:
                 logger.warning("Could not close the tunnel: %s", exc)
+
+    def _start_push(self) -> None:
+        """Make the push managers and start their sweepers, when push is on."""
+        push = getattr(self.config, "push", None)
+        if push is None or not push.enabled or self._push_enabled:
+            return
+        from .push_channels import ChannelManager
+        from .push_delivery import DeliveryGuaranteeManager
+        from .push_presence import PresenceManager
+
+        self._delivery_mgr = DeliveryGuaranteeManager(self, push.delivery)
+        self._channel_mgr = ChannelManager(self)
+        self._presence_mgr = PresenceManager(self, push.presence)
+        # The name the ``join`` handshake reads for its presence snapshot.
+        self._presence_manager = self._presence_mgr
+        self._delivery_mgr.start_sweeper()
+        self._presence_mgr.start_sweeper()
+        self._push_enabled = True
+
+    async def _stop_push(self) -> None:
+        """Stop the push sweepers and drop the managers (idempotent)."""
+        if not self._push_enabled:
+            return
+        self._push_enabled = False
+        delivery, presence = self._delivery_mgr, self._presence_mgr
+        self._channel_mgr = self._presence_mgr = self._delivery_mgr = None
+        self.__dict__.pop("_presence_manager", None)
+        await delivery.stop_sweeper()
+        await presence.stop_sweeper()
+
+    async def _handle_push_frame(
+        self, client_id: str, msg_type: str, data: dict[str, Any]
+    ) -> None:
+        """Pass an authorised push frame to its manager and send back the reply."""
+        # Channels and presence are shared by every client and belong to no
+        # agent, so a token that is limited to agents gets neither.
+        if self._client_agents.get(client_id) is not None:
+            await self._send_to_client(client_id, {
+                "type": "error",
+                "code": "forbidden",
+                "message": "push is not available to a token limited to agents",
+            })
+            return
+        if msg_type.startswith("channel."):
+            manager = self._channel_mgr
+        elif msg_type.startswith("presence."):
+            manager = self._presence_mgr
+        else:
+            manager = self._delivery_mgr
+        # ``client_id`` is this connection's, never one named in the frame.
+        reply = await manager.handle_message(client_id, msg_type, data)
+        if reply is not None:
+            await self._send_to_client(client_id, reply)
+
+    async def _forget_push_client(self, client_id: str) -> None:
+        """Drop a disconnected client's subscriptions, pending acks and presence."""
+        if not self._push_enabled:
+            return
+        presence = self._presence_mgr
+        self._channel_mgr.unsubscribe_all(client_id)
+        self._delivery_mgr.remove_client(client_id)
+        await presence.remove_presence(client_id)
 
     async def _cancel_liveness_task(self) -> None:
         """Stop the connection-liveness heartbeat/reaper task (idempotent)."""
@@ -5505,6 +5583,7 @@ class WebSocketGateway:
 
         # Issue #2798/#3911: stop the connection-liveness heartbeat/reaper.
         await self._cancel_liveness_task()
+        await self._stop_push()
 
         # Issue #4603: this is the graceful-stop path, so stamp a clean exit in
         # the durable lifecycle sentinel before we go. Only the process that
@@ -5578,8 +5657,11 @@ class WebSocketGateway:
         if authorize_method is not None:
             try:
                 params = data if isinstance(data, dict) else None
+                method = msg_type
+                if method in _PUSH_FRAMES and not self._push_enabled:
+                    method = ""  # push is off: answered as an unknown type
                 authorize_method(
-                    msg_type, self._client_scope_set(client_id), params
+                    method, self._client_scope_set(client_id), params
                 )
             except GatewayUnauthorized as exc:
                 await self._send_to_client(client_id, {
@@ -5593,6 +5675,10 @@ class WebSocketGateway:
                     ),
                 })
                 return True
+
+        if msg_type in _PUSH_FRAMES and self._push_enabled:
+            await self._handle_push_frame(client_id, msg_type, data)
+            return
 
         # Handle versioned handshake
         if msg_type == "hello":
@@ -5957,7 +6043,7 @@ class WebSocketGateway:
                 
                 # Build presence snapshot
                 presence_snapshot = []
-                if hasattr(self, '_presence_manager'):
+                if hasattr(self, '_presence_manager') and self._client_agents.get(client_id) is None:
                     from .push_presence import PresenceManager
                     if isinstance(self._presence_manager, PresenceManager):
                         presence_info = self._presence_manager.get_all_presence()
@@ -10463,6 +10549,12 @@ class WebSocketGateway:
             presence_mgr = getattr(self, "_presence_mgr", None)
             if presence_mgr is not None:
                 push_status["online_clients"] = presence_mgr.get_online_count()
+            store = getattr(getattr(self, "_delivery_mgr", None), "_sqlite_store", None)
+            if store is not None:
+                try:
+                    push_status["dead_letters"] = store.dead_letter_count()
+                except Exception:
+                    logger.debug("Could not count push dead letters", exc_info=True)
             redis_pubsub = getattr(self, "_redis_pubsub", None)
             if redis_pubsub is not None:
                 push_status["redis_connected"] = (

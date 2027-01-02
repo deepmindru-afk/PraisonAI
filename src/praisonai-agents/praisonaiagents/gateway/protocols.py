@@ -8164,6 +8164,17 @@ def _register_core_gateway_methods() -> None:
         "channels.pause": OperatorScope.ADMIN,
         "channels.resume": OperatorScope.ADMIN,
         "channels.reconnect": OperatorScope.ADMIN,
+        # Push service (``GatewayConfig.push``): receiving needs READ, putting
+        # something in front of other clients needs WRITE.
+        "channel.subscribe": OperatorScope.READ,
+        "channel.unsubscribe": OperatorScope.READ,
+        "channel.list": OperatorScope.READ,
+        "presence.query": OperatorScope.READ,
+        "presence.heartbeat": OperatorScope.READ,
+        "message_ack": OperatorScope.READ,
+        "message_nack": OperatorScope.READ,
+        "channel.create": OperatorScope.WRITE,
+        "channel.publish": OperatorScope.WRITE,
     }
     for name, scope in core.items():
         register_gateway_method(name, scope=scope, owner="core", replace=True)

@@ -163,6 +163,13 @@ class SqlitePushStore:
             conn.commit()
             return purged
 
+    def dead_letter_count(self) -> int:
+        """Number of deliveries given up on and not yet evicted."""
+        with self._lock, closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM push_delivery WHERE dead_lettered_at IS NOT NULL"
+            ).fetchone()[0]
+
     def load_all(self) -> List[tuple]:
         """Return the live persisted ``(client_id, GatewayEvent)`` for crash replay.
 
@@ -334,8 +341,6 @@ class DeliveryGuaranteeManager:
         if not self._config.enabled:
             return
 
-        await self.store_message(event, client_id=client_id)
-
         now = time.time()
         pending = PendingDelivery(
             event=event,
@@ -345,6 +350,9 @@ class DeliveryGuaranteeManager:
         )
         with self._lock:
             self._pending_acks.setdefault(client_id, {})[event.event_id] = pending
+        # Stored after it is pending, so a ``remove_client`` during the write
+        # is not undone.
+        await self.store_message(event, client_id=client_id)
 
     async def acknowledge(self, client_id: str, event_id: str) -> bool:
         """Mark a message as acknowledged by a client."""
@@ -405,6 +413,8 @@ class DeliveryGuaranteeManager:
         count = 0
         for event in events:
             event_dict = event.to_dict()
+            if event.target:
+                event_dict["channel"] = event.target
             event_dict["_redelivered"] = True
             if await self._gateway._send_to_client(client_id, event_dict):
                 count += 1
@@ -456,6 +466,8 @@ class DeliveryGuaranteeManager:
     ) -> Optional[Dict[str, Any]]:
         """Handle message_ack / message_nack message types."""
         event_id = data.get("event_id", "")
+        if not isinstance(event_id, str):
+            return {"type": "error", "code": "invalid_frame", "message": "invalid event_id"}
 
         if msg_type == "message_ack":
             ok = await self.acknowledge(client_id, event_id)
@@ -538,6 +550,8 @@ class DeliveryGuaranteeManager:
                         if self._pending_acks.get(cid, {}).get(eid) is not pending:
                             continue
                     event_dict = pending.event.to_dict()
+                    if pending.event.target:
+                        event_dict["channel"] = pending.event.target
                     event_dict["_redelivered"] = True
                     event_dict["_retry_count"] = pending.retry_count + 1
                     if not await self._gateway._send_to_client(cid, event_dict):

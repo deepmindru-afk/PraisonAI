@@ -231,7 +231,10 @@ class PollManager:
         except Exception as e:  # pragma: no cover - defensive
             logger.error("Durable poll drain failed for %s: %s", client_id, e)
             return []
-        return [ev.to_dict() for ev in events]
+        return [
+            {**ev.to_dict(), **({"channel": ev.target} if ev.target else {})}
+            for ev in events
+        ]
 
     # ------------------------------------------------------------------
     # HTTP route handlers (Starlette)
