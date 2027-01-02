@@ -6,11 +6,11 @@ Tests for DefaultSessionStore with JSON-based persistence.
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
-import builtins
-import importlib
 import pytest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -167,24 +167,24 @@ class TestFileLock:
                             pytest.fail(f"Lock interleaving detected: {results}")
 
     def test_import_without_fcntl(self):
-        """Test module import succeeds when fcntl is unavailable."""
-        import praisonaiagents.session.store as store_module
-        import importlib.util
-        original_import = builtins.__import__
+        """Test module import succeeds when fcntl is unavailable.
 
-        def import_without_fcntl(name, *args, **kwargs):
-            if name == "fcntl":
-                raise ImportError("fcntl unavailable")
-            return original_import(name, *args, **kwargs)
-
-        try:
-            with patch("builtins.__import__", side_effect=import_without_fcntl):
-                reloaded_module = importlib.reload(store_module)
-                assert reloaded_module._HAS_FCNTL is False
-        finally:
-            restored_module = importlib.reload(store_module)
-        
-        assert restored_module._HAS_FCNTL is (importlib.util.find_spec("fcntl") is not None)
+        In a subprocess: reloading the module here would leave later tests with
+        two ``FileLock`` classes, depending on which files a worker ran first.
+        """
+        code = (
+            "import builtins\n"
+            "original = builtins.__import__\n"
+            "def without_fcntl(name, *args, **kwargs):\n"
+            "    if name == 'fcntl':\n"
+            "        raise ImportError('fcntl unavailable')\n"
+            "    return original(name, *args, **kwargs)\n"
+            "builtins.__import__ = without_fcntl\n"
+            "import praisonaiagents.session.store as store\n"
+            "assert store._HAS_FCNTL is False\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
 
 
 class TestDefaultSessionStore:
