@@ -253,8 +253,11 @@ impl SessionData {
         self.updated_at = chrono::Utc::now().to_rfc3339();
     }
 
-    /// Drop all but the newest `max` messages.
-    fn keep_newest(&mut self, max: usize) {
+    /// Drop all but the newest `max` messages without splitting a tool exchange.
+    ///
+    /// Adjusts any recorded `last_compaction.message_index` in `extra` so
+    /// companion stores can reuse the exact same trimming semantics.
+    pub fn keep_newest(&mut self, max: usize) {
         let dropped = tail_start(&self.messages, max);
         self.messages.drain(..dropped);
         // The Python SDK stores the index up to which it has summarized.

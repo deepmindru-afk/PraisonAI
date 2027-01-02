@@ -107,8 +107,9 @@ pub(super) struct VectorIndex {
 
 impl std::fmt::Debug for VectorIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stored_chunks: usize = self.stored.values().sum();
         f.debug_struct("VectorIndex")
-            .field("records", &self.store.len())
+            .field("stored_chunks", &stored_chunks)
             .field("pending", &self.pending.len())
             .field("stale", &self.stale.len())
             .finish_non_exhaustive()
@@ -204,7 +205,7 @@ impl VectorIndex {
                 self.pending.len()
             )));
         }
-        if self.store.is_empty() || limit == 0 {
+        if limit == 0 || self.store.is_empty().await? {
             return Ok(Vec::new());
         }
         let query_vector = self.embed(&[query]).await?.remove(0);

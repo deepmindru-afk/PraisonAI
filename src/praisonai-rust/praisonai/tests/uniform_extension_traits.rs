@@ -232,11 +232,35 @@ async fn arc_dyn_blanket_impls_work_across_all_core_traits() {
 
     let vector_store: Arc<dyn VectorStoreProtocol> = Arc::new(InMemoryVectorStore::new());
     assert_vector_store(&vector_store);
+    assert!(vector_store.is_empty().await.unwrap());
     vector_store
         .add(VectorRecord::new("v1", "hello", vec![1.0, 0.0]))
         .await
         .unwrap();
-    assert_eq!(vector_store.len(), 1);
+    assert_eq!(vector_store.len().await.unwrap(), 1);
+    assert!(!vector_store.is_empty().await.unwrap());
+
+    let boxed_store: Box<dyn VectorStoreProtocol> = Box::new(InMemoryVectorStore::new());
+    assert_vector_store(&boxed_store);
+    assert!(boxed_store.is_empty().await.unwrap());
+
+    // KnowledgeBuilder::vector_store accepts concrete, Arc<dyn>, and Box<dyn> stores.
+    let embedder_for_kb: Arc<dyn EmbeddingProvider> = Arc::new(DummyEmbeddingProvider);
+    let _ = Knowledge::new()
+        .embedding_provider(Arc::clone(&embedder_for_kb))
+        .vector_store(InMemoryVectorStore::new())
+        .build()
+        .unwrap();
+    let _ = Knowledge::new()
+        .embedding_provider(Arc::clone(&embedder_for_kb))
+        .vector_store(Arc::clone(&vector_store))
+        .build()
+        .unwrap();
+    let _ = Knowledge::new()
+        .embedding_provider(embedder_for_kb)
+        .vector_store(boxed_store)
+        .build()
+        .unwrap();
 
     let knowledge = Knowledge::new().build().unwrap();
     let retriever: Arc<dyn RetrieverProtocol> = Arc::new(knowledge);
@@ -351,6 +375,11 @@ async fn session_store_async_round_trip_and_builder_compatibility() {
         assert_eq!(loaded.messages[0].content, "hello");
         assert_eq!(loaded.messages[1].content, "world");
 
+        let mut trimmed = loaded.clone();
+        trimmed.keep_newest(1);
+        assert_eq!(trimmed.messages.len(), 1);
+        assert_eq!(trimmed.messages[0].content, "world");
+
         let listed = store.list(10).await.unwrap();
         assert_eq!(listed.len(), 1);
 
@@ -408,5 +437,5 @@ async fn concurrent_shared_access_on_memory_adapter_and_vector_store() {
     }
 
     assert_eq!(memory.get_short_term().await.unwrap().len(), 80);
-    assert_eq!(vectors.len(), 80);
+    assert_eq!(vectors.len().await.unwrap(), 80);
 }

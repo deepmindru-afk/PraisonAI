@@ -305,11 +305,11 @@ pub trait VectorStoreProtocol: Send + Sync {
     async fn clear(&self) -> Result<()>;
 
     /// Get record count
-    fn len(&self) -> usize;
+    async fn len(&self) -> Result<usize>;
 
     /// Check if empty
-    fn is_empty(&self) -> bool {
-        self.len() == 0
+    async fn is_empty(&self) -> Result<bool> {
+        Ok(self.len().await? == 0)
     }
 }
 
@@ -339,12 +339,47 @@ impl<T: VectorStoreProtocol + ?Sized> VectorStoreProtocol for Arc<T> {
         (**self).clear().await
     }
 
-    fn len(&self) -> usize {
-        (**self).len()
+    async fn len(&self) -> Result<usize> {
+        (**self).len().await
     }
 
-    fn is_empty(&self) -> bool {
-        (**self).is_empty()
+    async fn is_empty(&self) -> Result<bool> {
+        (**self).is_empty().await
+    }
+}
+
+#[async_trait]
+impl<T: VectorStoreProtocol + ?Sized> VectorStoreProtocol for Box<T> {
+    async fn add(&self, record: VectorRecord) -> Result<String> {
+        (**self).add(record).await
+    }
+
+    async fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResultItem>> {
+        (**self).search(query_embedding, limit).await
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<VectorRecord>> {
+        (**self).get(id).await
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool> {
+        (**self).delete(id).await
+    }
+
+    async fn get_all(&self, limit: usize) -> Result<Vec<VectorRecord>> {
+        (**self).get_all(limit).await
+    }
+
+    async fn clear(&self) -> Result<()> {
+        (**self).clear().await
+    }
+
+    async fn len(&self) -> Result<usize> {
+        (**self).len().await
+    }
+
+    async fn is_empty(&self) -> Result<bool> {
+        (**self).is_empty().await
     }
 }
 
@@ -438,8 +473,8 @@ impl VectorStoreProtocol for InMemoryVectorStore {
         Ok(())
     }
 
-    fn len(&self) -> usize {
-        sync::read(&self.records).items().len()
+    async fn len(&self) -> Result<usize> {
+        Ok(sync::read(&self.records).items().len())
     }
 }
 
@@ -1496,9 +1531,12 @@ impl KnowledgeBuilder {
         self
     }
 
-    /// Keep the vectors here instead of in an [`InMemoryVectorStore`]
-    pub fn vector_store(mut self, store: Box<dyn VectorStoreProtocol>) -> Self {
-        self.store = Some(store);
+    /// Keep the vectors here instead of in an [`InMemoryVectorStore`].
+    ///
+    /// Accepts concrete vector stores, `Arc<dyn VectorStoreProtocol>`, and
+    /// `Box<dyn VectorStoreProtocol>`.
+    pub fn vector_store(mut self, store: impl VectorStoreProtocol + 'static) -> Self {
+        self.store = Some(Box::new(store));
         self
     }
 
@@ -1641,7 +1679,7 @@ mod tests {
         let record = VectorRecord::new("1", "test text", vec![1.0, 0.0, 0.0]);
         store.add(record).await.unwrap();
 
-        assert_eq!(store.len(), 1);
+        assert_eq!(store.len().await.unwrap(), 1);
 
         let results = store.search(&[1.0, 0.0, 0.0], 10).await.unwrap();
         assert_eq!(results.len(), 1);
@@ -1651,7 +1689,7 @@ mod tests {
         assert!(record.is_some());
 
         store.delete("1").await.unwrap();
-        assert!(store.is_empty());
+        assert!(store.is_empty().await.unwrap());
     }
 
     #[tokio::test]
@@ -1806,7 +1844,7 @@ mod tests {
         for (id, text) in [("1", "one"), ("2", "two"), ("3", "three"), ("1", "ONE")] {
             store.add(VectorRecord::new(id, text, vec![1.0, 0.0])).await.unwrap();
         }
-        assert_eq!(store.len(), 3);
+        assert_eq!(store.len().await.unwrap(), 3);
         assert_eq!(store.get("1").await.unwrap().unwrap().text, "ONE");
 
         assert!(store.delete("2").await.unwrap());
