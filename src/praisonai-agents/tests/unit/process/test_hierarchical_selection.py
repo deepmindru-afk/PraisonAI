@@ -69,41 +69,6 @@ def _drive_sync(process, add_task, instruction_sequence):
     return yielded, calls["n"]
 
 
-def test_reject_manager_task_id_selection_sync():
-    process, user_task, add_task = _build_process()
-    # manager_task will get id 1; user task is id 0.
-    seq = [
-        ManagerInstructions(task_id=1, agent_name="manager_task", action="execute"),
-        ManagerInstructions(task_id=0, agent_name="Worker", action="execute"),
-    ]
-    yielded, _ = _drive_sync(process, add_task, seq)
-
-    # Only the real user task (id 0) should ever be yielded for execution.
-    assert yielded == [0]
-    assert 1 not in yielded
-
-
-def test_valid_user_task_id_still_executes_sync():
-    process, user_task, add_task = _build_process()
-    seq = [ManagerInstructions(task_id=0, agent_name="Worker", action="execute")]
-    yielded, _ = _drive_sync(process, add_task, seq)
-    assert yielded == [0]
-
-
-def test_exhausted_self_selection_does_not_run_manager_task_sync(caplog):
-    import logging
-
-    process, user_task, add_task = _build_process()
-    # Manager always self-selects; must never yield the manager_task for execution.
-    seq = [ManagerInstructions(task_id=1, agent_name="manager_task", action="execute")]
-    with caplog.at_level(logging.WARNING):
-        yielded, _ = _drive_sync(process, add_task, seq)
-    assert yielded == []
-    # The re-prompt warning must advertise only the delegable user id (0),
-    # never the synthetic manager_task id (1).
-    assert "valid IDs: [0]" in caplog.text
-
-
 def _drive_async(process, add_task, instruction_sequence):
     calls = {"n": 0}
 
@@ -132,7 +97,47 @@ def _drive_async(process, add_task, instruction_sequence):
             pass
         return yielded
 
-    return asyncio.run(run())
+    return asyncio.run(run()), calls["n"]
+
+
+both_engines = pytest.mark.parametrize("drive", [_drive_sync, _drive_async], ids=["sync", "async"])
+
+
+def test_reject_manager_task_id_selection_sync():
+    process, user_task, add_task = _build_process()
+    # manager_task will get id 1; user task is id 0.
+    seq = [
+        ManagerInstructions(task_id=1, agent_name="manager_task", action="execute"),
+        ManagerInstructions(task_id=0, agent_name="Worker", action="execute"),
+    ]
+    yielded, _ = _drive_sync(process, add_task, seq)
+
+    # Only the real user task (id 0) should ever be yielded for execution.
+    assert yielded == [0]
+    assert 1 not in yielded
+
+
+@both_engines
+def test_valid_user_task_id_still_executes(drive):
+    process, user_task, add_task = _build_process()
+    seq = [ManagerInstructions(task_id=0, agent_name="Worker", action="execute")]
+    yielded, _ = drive(process, add_task, seq)
+    assert yielded == [0]
+
+
+@both_engines
+def test_exhausted_self_selection_does_not_run_manager_task(caplog, drive):
+    import logging
+
+    process, user_task, add_task = _build_process()
+    # Manager always self-selects; must never yield the manager_task for execution.
+    seq = [ManagerInstructions(task_id=1, agent_name="manager_task", action="execute")]
+    with caplog.at_level(logging.WARNING):
+        yielded, _ = drive(process, add_task, seq)
+    assert yielded == []
+    # The re-prompt warning must advertise only the delegable user id (0),
+    # never the synthetic manager_task id (1).
+    assert "valid IDs: [0]" in caplog.text
 
 
 def test_reject_manager_task_id_selection_async():
@@ -141,7 +146,7 @@ def test_reject_manager_task_id_selection_async():
         ManagerInstructions(task_id=1, agent_name="manager_task", action="execute"),
         ManagerInstructions(task_id=0, agent_name="Worker", action="execute"),
     ]
-    yielded = _drive_async(process, add_task, seq)
+    yielded, _ = _drive_async(process, add_task, seq)
     assert yielded == [0]
     assert 1 not in yielded
 
@@ -168,11 +173,12 @@ def test_precompleted_task_lets_loop_terminate_async():
     process, user_task, add_task = _build_process()
     process.tasks[0].status = "completed"
     seq = [ManagerInstructions(task_id=0, agent_name="Worker", action="execute")]
-    yielded = _drive_async(process, add_task, seq)
+    yielded, _ = _drive_async(process, add_task, seq)
     assert yielded == []
 
 
-def test_reselected_completed_task_not_double_counted_sync():
+@both_engines
+def test_reselected_completed_task_not_double_counted(drive):
     """A manager that re-selects a task after it completes must not advance the
     counter twice and skip a genuinely unexecuted task."""
     worker = Agent(name="Worker", role="Analyst", goal="Analyze", backstory="Analyst")
@@ -196,7 +202,7 @@ def test_reselected_completed_task_not_double_counted_sync():
         ManagerInstructions(task_id=0, agent_name="Worker", action="execute"),
         ManagerInstructions(task_id=1, agent_name="Worker", action="execute"),
     ]
-    yielded, _ = _drive_sync(process, add_task, seq)
+    yielded, _ = drive(process, add_task, seq)
     assert yielded == [0, 1]
 
 
@@ -226,7 +232,8 @@ def test_stale_manager_from_prior_run_lets_loop_terminate_sync():
     assert yielded == []
 
 
-def test_aborted_prior_manager_not_selectable_sync(caplog):
+@both_engines
+def test_aborted_prior_manager_not_selectable(caplog, drive):
     """A stale manager left NOT completed by an aborted prior run must still be
     rejected as a delegation target (by id) and excluded from the count so the
     loop can finish once the real work is done."""
@@ -245,7 +252,7 @@ def test_aborted_prior_manager_not_selectable_sync(caplog):
         ManagerInstructions(task_id=0, agent_name="Worker", action="execute"),
     ]
     with caplog.at_level(logging.WARNING):
-        yielded, _ = _drive_sync(process, add_task, seq)
+        yielded, _ = drive(process, add_task, seq)
     # Only the real user task runs; the stale manager (id 1) is never executed.
     assert yielded == [0]
     assert 1 not in yielded
@@ -261,11 +268,12 @@ def test_stale_manager_from_prior_run_lets_loop_terminate_async():
     process.tasks[prior_id].status = "completed"
     process.tasks[0].status = "completed"
     seq = [ManagerInstructions(task_id=0, agent_name="Worker", action="execute")]
-    yielded = _drive_async(process, add_task, seq)
+    yielded, _ = _drive_async(process, add_task, seq)
     assert yielded == []
 
 
-def test_user_task_named_manager_task_is_still_delegable_sync():
+@both_engines
+def test_user_task_named_manager_task_is_still_delegable(drive):
     """Rejection must key off the synthetic task's *id*, not its name, so a
     legitimate user task named ``manager_task`` (id 0) still executes while the
     synthetic manager (id 1) is refused."""
@@ -287,7 +295,7 @@ def test_user_task_named_manager_task_is_still_delegable_sync():
 
     add_task(user_task)  # id 0
     seq = [ManagerInstructions(task_id=0, agent_name="Worker", action="execute")]
-    yielded, _ = _drive_sync(process, add_task, seq)
+    yielded, _ = drive(process, add_task, seq)
     # The user task at id 0 must run even though it shares the synthetic name.
     assert yielded == [0]
 

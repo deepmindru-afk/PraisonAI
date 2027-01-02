@@ -77,11 +77,11 @@ class TestProcessManagerAgentModernization:
         import inspect
         from praisonaiagents.process.process import Process
         
-        # Get source of hierarchical method (sync version)
-        source = inspect.getsource(Process.hierarchical)
+        # The engine both hierarchical() and ahierarchical() run
+        source = inspect.getsource(Process._hierarchical_steps)
         
         # After fix: should contain output= consolidated param
-        assert 'output=' in source, "Process.hierarchical should use output= consolidated param"
+        assert 'output=' in source, "the hierarchical engine should use output= consolidated param"
 
 
 class TestAutoAgentsConsolidatedParams:

@@ -3,7 +3,7 @@ import asyncio
 import threading
 import time
 import json
-from typing import Dict, Optional, List, Any, AsyncGenerator
+from typing import Dict, Optional, List, Any, AsyncGenerator, NamedTuple
 from pydantic import BaseModel, ConfigDict
 from ..agent.agent import Agent
 from ..errors import BudgetExceededError
@@ -38,6 +38,12 @@ def find_branches(tasks) -> Dict[str, List[Task]]:
 class LoopItems(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     items: List[Any]
+
+class _ManagerRequest(NamedTuple):
+    """What _hierarchical_steps() yields when the manager must choose the next task."""
+    manager_task: Task
+    prompt: str
+
 
 class Process:
     DEFAULT_RETRY_LIMIT = 3  # Predefined retry limit in a common place
@@ -823,6 +829,23 @@ class Process:
                 logger.debug(f"Fallback attempt {fallback_attempts}: No 'not started' task found within retry limit.")
         return None # Return None if no task found after all attempts
 
+    @staticmethod
+    def _manager_json_prompt(manager_prompt, ManagerInstructions):
+        """Add to the prompt the JSON structure the manager must answer with."""
+        # Generate JSON structure description from Pydantic model
+        try:
+            schema = ManagerInstructions.model_json_schema()
+            props_desc = ", ".join([f'"{k}": <{v.get("type", "any")}>' for k, v in schema.get('properties', {}).items()])
+            required_props = schema.get('required', [])
+            required_props_str = ', '.join(f'"{p}"' for p in required_props)
+            required_desc = f" (required: {required_props_str})" if required_props else ""
+            json_structure_desc = "{" + props_desc + "}"
+            return manager_prompt + f"\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {json_structure_desc}{required_desc}"
+        except Exception as schema_error:
+            logger.warning(f"Could not generate schema for ManagerInstructions: {schema_error}. Using hardcoded prompt.")
+            # Fallback to hardcoded prompt if schema generation fails
+            return manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
+
     async def _get_manager_instructions_with_fallback_async(self, manager_task, manager_prompt, ManagerInstructions):
         """Async version of getting manager instructions with fallback"""
         try:
@@ -835,19 +858,7 @@ class Process:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode
             try:
-                # Generate JSON structure description from Pydantic model
-                try:
-                    schema = ManagerInstructions.model_json_schema()
-                    props_desc = ", ".join([f'"{k}": <{v.get("type", "any")}>' for k, v in schema.get('properties', {}).items()])
-                    required_props = schema.get('required', [])
-                    required_props_str = ', '.join(f'"{p}"' for p in required_props)
-                    required_desc = f" (required: {required_props_str})" if required_props else ""
-                    json_structure_desc = "{" + props_desc + "}"
-                    enhanced_prompt = manager_prompt + f"\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {json_structure_desc}{required_desc}"
-                except Exception as schema_error:
-                    logger.warning(f"Could not generate schema for ManagerInstructions: {schema_error}. Using hardcoded prompt.")
-                    # Fallback to hardcoded prompt if schema generation fails
-                    enhanced_prompt = manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
+                enhanced_prompt = self._manager_json_prompt(manager_prompt, ManagerInstructions)
                 
                 return await self._get_json_response_async(manager_task, enhanced_prompt, ManagerInstructions)
             except (BudgetExceededError, InterruptedError):
@@ -881,19 +892,7 @@ class Process:
             logger.info(f"Structured output failed: {e}, falling back to JSON mode...")
             # Fallback to regular JSON mode with explicit JSON instructions
             try:
-                # Generate JSON structure description from Pydantic model
-                try:
-                    schema = ManagerInstructions.model_json_schema()
-                    props_desc = ", ".join([f'"{k}": <{v.get("type", "any")}>' for k, v in schema.get('properties', {}).items()])
-                    required_props = schema.get('required', [])
-                    required_props_str = ', '.join(f'"{p}"' for p in required_props)
-                    required_desc = f" (required: {required_props_str})" if required_props else ""
-                    json_structure_desc = "{" + props_desc + "}"
-                    enhanced_prompt = manager_prompt + f"\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {json_structure_desc}{required_desc}"
-                except Exception as schema_error:
-                    logger.warning(f"Could not generate schema for ManagerInstructions: {schema_error}. Using hardcoded prompt.")
-                    # Fallback to hardcoded prompt if schema generation fails
-                    enhanced_prompt = manager_prompt + "\n\nIMPORTANT: Respond with valid JSON only, using this exact structure: {\"task_id\": <int>, \"agent_name\": \"<string>\", \"action\": \"<execute or stop>\"}"
+                enhanced_prompt = self._manager_json_prompt(manager_prompt, ManagerInstructions)
                 
                 response = llm.get_response(
                     prompt=enhanced_prompt,
@@ -1081,238 +1080,74 @@ class Process:
         for task_id in self.sequential():
             yield task_id
 
+    def _ask_manager(self, manager_task, manager_prompt):
+        """Ask the manager once. None ends the run."""
+        try:
+            logger.info("Requesting manager instructions...")
+            parsed_instructions = self._get_manager_instructions_with_fallback(
+                manager_task, manager_prompt, ManagerInstructions
+            )
+            logger.info(f"Manager instructions: {parsed_instructions}")
+            return parsed_instructions
+        except (BudgetExceededError, InterruptedError):
+            manager_task.status = "failed"
+            raise
+        except Exception as e:
+            display_error(f"Manager parse error: {e}")
+            logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+            return None
+
+    async def _ask_manager_async(self, manager_task, manager_prompt):
+        """Ask the manager, retrying with pauses. None ends the run."""
+        # Retry logic for manager instruction failures
+        MAX_MANAGER_RETRIES = 3
+        for manager_attempt in range(MAX_MANAGER_RETRIES):
+            try:
+                logger.info(f"Requesting manager instructions (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES})...")
+                if manager_task.async_execution:
+                    parsed_instructions = await self._get_manager_instructions_with_fallback_async(
+                        manager_task, manager_prompt, ManagerInstructions
+                    )
+                else:
+                    # Offload sync call to thread to avoid blocking event loop
+                    parsed_instructions = await asyncio.to_thread(
+                        self._get_manager_instructions_with_fallback,
+                        manager_task, manager_prompt, ManagerInstructions
+                    )
+                logger.info(f"Manager instructions: {parsed_instructions}")
+                return parsed_instructions
+            except (BudgetExceededError, InterruptedError):
+                manager_task.status = "failed"
+                raise
+            except Exception as e:
+                if manager_attempt < MAX_MANAGER_RETRIES - 1:
+                    # Not the last attempt, wait with exponential backoff
+                    delay = 2 ** manager_attempt
+                    logger.warning(
+                        f"Manager parse error (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES}), "
+                        f"retrying in {delay}s: {e}"
+                    )
+                    # Always use async sleep in async context
+                    await asyncio.sleep(delay)
+                else:
+                    # Final attempt failed
+                    display_error(f"Manager failed after {MAX_MANAGER_RETRIES} attempts: {e}")
+                    logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+        return None
+
     async def ahierarchical(self) -> AsyncGenerator[str, None]:
         """Async version of hierarchical method"""
-        logger.debug(f"Starting hierarchical task execution with {len(self.tasks)} tasks")
-        manager_agent = Agent(
-            name="Manager",
-            role="Project manager",
-            goal="Manage the entire flow of tasks and delegate them to the right agent",
-            backstory="Expert project manager to coordinate tasks among agents",
-            llm=self.manager_llm,
-            output={"verbose": self.verbose, "markdown": True},
-            reflection=False
-        )
-        self._manager_agent = manager_agent
-
-        manager_task = Task(
-            name="manager_task",
-            description="Decide the order of tasks and which agent executes them",
-            expected_output="All tasks completed successfully",
-            agent=manager_agent
-        )
-        manager_task._synthetic_manager_task = True
-        manager_task_id = yield manager_task
-        logger.info(f"Created manager task with ID {manager_task_id}")
-        self._synthetic_manager_task_ids.add(manager_task_id)
-        self._close_previous_manager_tasks(manager_task_id)
-
-        # Exclude every synthetic manager this Process has injected — not just the
-        # current one. Re-running the same team leaves prior managers in self.tasks
-        # (they are never removed and an aborted run may not have marked its manager
-        # completed), so counting them as real work would keep completed_count below
-        # total_tasks forever and the loop could only exit via manager "stop" /
-        # max iterations. Keyed by id (not name) so a user task named "manager_task"
-        # stays delegable.
-        excluded_task_ids = self._hierarchical_excluded_task_ids()
-
-        total_tasks = len([tid for tid in self.tasks if tid not in excluded_task_ids])
-        # Seed completion accounting with tasks already completed before this run
-        # (e.g. re-running the same team). Tracking counted ids by object identity
-        # keeps the counter idempotent: a task is counted exactly once, whether it
-        # was pre-completed or completes during this run. Without this seed,
-        # pre-completed tasks would hit the re-selection branch and never be
-        # counted, making completed_count < total_tasks permanently and the loop
-        # only exitable via manager "stop" / max iterations.
-        counted_task_ids = {
-            tid for tid, tk in self.tasks.items()
-            if tid not in excluded_task_ids and tk.status == "completed"
-        }
-        completed_count = len(counted_task_ids)
-        logger.info(f"Need to complete {total_tasks} tasks (excluding manager task)")
-        
-        # Track invalid selection attempts and error context
-        invalid_selection_attempts = 0
-        MAX_INVALID_SELECTIONS = 3
-        error_context = ""
-
-        # Bound the manager-directed delegation loop. Without this a task that
-        # ends in status "failed" (a valid id that is never "completed") is
-        # re-selectable forever, so the loop can run indefinitely. Mirror the
-        # max_iter ceiling workflow() already enforces, plus a per-task cap so a
-        # repeatedly-failing task becomes terminal instead of being retried
-        # without bound.
-        current_iter = 0
-        delegated_task_ids = set()
-
-        while completed_count < total_tasks:
-            current_iter += 1
-            if current_iter > self.max_iter:
-                logger.info(f"Max iteration limit {self.max_iter} reached, ending hierarchical process.")
-                break
-            tasks_summary = []
-            for tid, tk in self.tasks.items():
-                if tid in excluded_task_ids:
-                    continue
-                task_info = {
-                    "task_id": tid,
-                    "name": tk.name,
-                    "description": tk.description,
-                    "status": tk.status if tk.status else "not started",
-                    "agent": tk.agent.name if tk.agent else "No agent"
-                }
-                tasks_summary.append(task_info)
-                logger.info(f"Task {tid} status: {task_info}")
-
-            manager_prompt = f"""
-Here is the current status of all tasks except yours (manager_task):
-{tasks_summary}
-
-Provide a JSON with the structure:
-{{
-   "task_id": <int>,
-   "agent_name": "<string>",
-   "action": "<execute or stop>"
-}}
-""" + error_context
-
-            # Retry logic for manager instruction failures
-            MAX_MANAGER_RETRIES = 3
-            parsed_instructions = None
-            
-            for manager_attempt in range(MAX_MANAGER_RETRIES):
-                try:
-                    logger.info(f"Requesting manager instructions (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES})...")
-                    if manager_task.async_execution:
-                        parsed_instructions = await self._get_manager_instructions_with_fallback_async(
-                            manager_task, manager_prompt, ManagerInstructions
-                        )
-                    else:
-                        # Offload sync call to thread to avoid blocking event loop
-                        parsed_instructions = await asyncio.to_thread(
-                            self._get_manager_instructions_with_fallback,
-                            manager_task, manager_prompt, ManagerInstructions
-                        )
-                    logger.info(f"Manager instructions: {parsed_instructions}")
-                    break  # Success, exit retry loop
-                except (BudgetExceededError, InterruptedError):
-                    manager_task.status = "failed"
-                    raise
-                except Exception as e:
-                    if manager_attempt < MAX_MANAGER_RETRIES - 1:
-                        # Not the last attempt, wait with exponential backoff
-                        delay = 2 ** manager_attempt
-                        logger.warning(
-                            f"Manager parse error (attempt {manager_attempt + 1}/{MAX_MANAGER_RETRIES}), "
-                            f"retrying in {delay}s: {e}"
-                        )
-                        # Always use async sleep in async context
-                        await asyncio.sleep(delay)
-                    else:
-                        # Final attempt failed
-                        display_error(f"Manager failed after {MAX_MANAGER_RETRIES} attempts: {e}")
-                        logger.error(f"Manager parse error: {str(e)}", exc_info=True)
-            
-            # If all retries failed, break out of the main loop
-            if parsed_instructions is None:
-                break
-
-            selected_task_id = parsed_instructions.task_id
-            selected_agent_name = parsed_instructions.agent_name
-            action = parsed_instructions.action
-
-            logger.info(f"Manager selected task_id={selected_task_id}, agent={selected_agent_name}, action={action}")
-
-            if action.lower() == "stop":
-                logger.info("Manager decided to stop task execution")
-                break
-
-            selected_task = self.tasks.get(selected_task_id)
-            if selected_task is None or selected_task_id in excluded_task_ids:
-                # Reject unknown ids and any synthetic manager_task by its actual id
-                # (the manager must never delegate to itself, nor to a stale manager
-                # left by a prior run of the same team). Matching by id avoids
-                # colliding with a legitimate user task named "manager_task".
-                # Re-prompt with the delegable IDs only.
-                invalid_selection_attempts += 1
-                if invalid_selection_attempts > MAX_INVALID_SELECTIONS:
-                    logger.error(
-                        f"Manager produced {invalid_selection_attempts} invalid task selections; aborting."
-                    )
-                    break
-
-                valid_task_ids = [
-                    tid for tid in self.tasks if tid not in excluded_task_ids
-                ]
-                logger.warning(
-                    f"Manager selected invalid task_id={selected_task_id} "
-                    f"(attempt {invalid_selection_attempts}/{MAX_INVALID_SELECTIONS}); valid IDs: {valid_task_ids}"
-                )
-                # Set error context for next iteration (instead of appending to prompt that gets rebuilt)
-                error_context = (
-                    f"\n\n[ERROR] Your previous selection of task_id={selected_task_id} was invalid. "
-                    f"Valid task IDs are: {valid_task_ids}. Never select manager_task. "
-                    f"Please select again from the valid options."
-                )
-                continue  # Re-prompt the manager instead of breaking
-            
-            # Reset on valid selection
-            invalid_selection_attempts = 0
-            error_context = ""
-
-            original_agent = selected_task.agent.name if selected_task.agent else "None"
-            for a in self.agents:
-                if a.name == selected_agent_name:
-                    selected_task.agent = a
-                    logger.info(f"Changed agent for task {selected_task_id} from {original_agent} to {selected_agent_name}")
-                    break
-
-            # An already-delegated worker exhausted its own task budget. Keep
-            # that budget terminal within this run, independent of manager policy.
-            if self.tasks[selected_task_id].status == "failed" and selected_task_id in delegated_task_ids:
-                excluded_task_ids.add(selected_task_id)
-                if selected_task_id not in counted_task_ids:
-                    counted_task_ids.add(selected_task_id)
-                    completed_count += 1
-                continue
-
-            if self.tasks[selected_task_id].status != "completed":
-                logger.info(f"Starting execution of task {selected_task_id}")
-                self._trace_delegate(selected_task_id, tasks_summary)
-                delegated_task_ids.add(selected_task_id)
-                yield selected_task_id
-                logger.info(f"Finished execution of task {selected_task_id}, status: {self.tasks[selected_task_id].status}")
-                # Count a task toward completion only the first time it actually
-                # transitions to "completed" (tracked by id). Counting on every
-                # status check would double-count a task the manager re-selects
-                # after it is already completed, letting completed_count reach
-                # total_tasks early and silently skipping genuinely unexecuted
-                # tasks.
-                if (
-                    self.tasks[selected_task_id].status == "completed"
-                    and selected_task_id not in counted_task_ids
-                ):
-                    counted_task_ids.add(selected_task_id)
-                    completed_count += 1
-                    logger.info(f"Task {selected_task_id} completed. Total completed: {completed_count}/{total_tasks}")
+        steps = self._hierarchical_steps()
+        answer = None
+        while True:
+            try:
+                step = steps.send(answer)
+            except StopIteration:
+                return
+            if isinstance(step, _ManagerRequest):
+                answer = await self._ask_manager_async(step.manager_task, step.prompt)
             else:
-                logger.warning(f"Manager re-selected already-completed task {selected_task_id}; ignoring re-selection.")
-
-        # Distinguish genuine completion from a bounded early exit (max_iter,
-        # repeated invalid selections, manager "stop", or manager failure). Only
-        # report success when every delegable task is accounted for; otherwise
-        # mark the manager terminal without falsely logging full completion.
-        if completed_count >= total_tasks:
-            self._close_manager_task(self.tasks[manager_task.id], "completed", self._manager_summary())
-            if self.verbose >= 1:
-                logger.info("All tasks completed under manager supervision.")
-        else:
-            self._close_manager_task(self.tasks[manager_task.id], "failed", self._manager_summary())
-            logger.warning(
-                f"Hierarchical process ended with {completed_count}/{total_tasks} tasks completed; "
-                f"some tasks were not executed."
-            )
-        logger.info("Hierarchical task execution finished")
+                answer = yield step
 
     def workflow(self):
         """Synchronous version of workflow method.
@@ -1782,6 +1617,25 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
 
     def hierarchical(self):
         """Synchronous version of hierarchical method"""
+        steps = self._hierarchical_steps()
+        answer = None
+        while True:
+            try:
+                step = steps.send(answer)
+            except StopIteration:
+                return
+            if isinstance(step, _ManagerRequest):
+                answer = self._ask_manager(step.manager_task, step.prompt)
+            else:
+                answer = yield step
+
+    def _hierarchical_steps(self):
+        """The loop shared by hierarchical() and ahierarchical().
+
+        Yields the synthetic manager task (and receives its id), the id of each
+        task to run, and a _ManagerRequest (and receives the instructions, or
+        None to end the run).
+        """
         logger.debug(f"Starting hierarchical task execution with {len(self.tasks)} tasks")
         manager_agent = Agent(
             name="Manager",
@@ -1875,18 +1729,8 @@ Provide a JSON with the structure:
 }}
 """ + error_context
 
-            try:
-                logger.info("Requesting manager instructions...")
-                parsed_instructions = self._get_manager_instructions_with_fallback(
-                    manager_task, manager_prompt, ManagerInstructions
-                )
-                logger.info(f"Manager instructions: {parsed_instructions}")
-            except (BudgetExceededError, InterruptedError):
-                manager_task.status = "failed"
-                raise
-            except Exception as e:
-                display_error(f"Manager parse error: {e}")
-                logger.error(f"Manager parse error: {str(e)}", exc_info=True)
+            parsed_instructions = yield _ManagerRequest(manager_task, manager_prompt)
+            if parsed_instructions is None:
                 break
 
             selected_task_id = parsed_instructions.task_id
