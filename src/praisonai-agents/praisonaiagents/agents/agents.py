@@ -2865,27 +2865,7 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         self._show_token_usage_if_asked()
 
-        # When planning ran, results live in the executed plan-step tasks
-        # (self.tasks is restored to the user's original set for reuse).
-        result_tasks = getattr(self, "_plan_tasks", None) if self.planning else None
-        if not result_tasks:
-            result_tasks = self.tasks
-
-        # Get results
-        results = self._collect_results(result_tasks)
-        
-        # By default, return only the final agent's response
-        if not return_dict and not getattr(self, "_team_stopped", False):
-            last_task_id = self._final_task_id(result_tasks)
-            if last_task_id is not None:
-                last_task = result_tasks.get(last_task_id)
-                if getattr(last_task, "status", None) != "failed":
-                    last_result = self.get_task_result(last_task_id, result_tasks)
-                    if last_result:
-                        return last_result.raw
-                    
-        # Return full results dict if return_dict is True or if no final result was found
-        return results
+        return self._final_output(return_dict)
 
     def save_output_to_file(self, task, task_output):
         if task.output_file:
@@ -3173,6 +3153,30 @@ class AgentTeam(SpawnAnnounceProtocol):
             "task_errors": {tid: redact_outbound(f"{type(e).__name__}: {e}") for tid, e in errors.items() if e is not None},
         }
 
+    def _final_output(self, return_dict: bool) -> Union[str, Dict[str, Any]]:
+        """The last agent's answer, or the full results when asked for or when there is none."""
+        # When planning ran, results live in the executed plan-step tasks
+        # (self.tasks is restored to the user's original set for reuse).
+        result_tasks = getattr(self, "_plan_tasks", None) if self.planning else None
+        if not result_tasks:
+            result_tasks = self.tasks
+
+        # Get results
+        results = self._collect_results(result_tasks)
+
+        # By default, return only the final agent's response
+        if not return_dict and not getattr(self, "_team_stopped", False):
+            last_task_id = self._final_task_id(result_tasks)
+            if last_task_id is not None:
+                last_task = result_tasks.get(last_task_id)
+                if getattr(last_task, "status", None) != "failed":
+                    last_result = self.get_task_result(last_task_id, result_tasks)
+                    if last_result:
+                        return last_result.raw
+
+        # Return full results dict if return_dict is True or if no final result was found
+        return results
+
     def get_task_details(self, task_id):
         if task_id in self.tasks:
             return str(self.tasks[task_id])
@@ -3438,26 +3442,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         self._show_token_usage_if_asked()
 
-        # When planning ran, results live in the executed plan-step tasks
-        # (self.tasks is restored to the user's original set for reuse).
-        result_tasks = getattr(self, "_plan_tasks", None) if self.planning else None
-        if not result_tasks:
-            result_tasks = self.tasks
-
-        # Get results
-        results = self._collect_results(result_tasks)
-        
-        # By default, return only the final agent's response
-        if not return_dict and not getattr(self, "_team_stopped", False):
-            last_task_id = self._final_task_id(result_tasks)
-            if last_task_id is not None:
-                last_task = result_tasks.get(last_task_id)
-                if getattr(last_task, "status", None) != "failed":
-                    last_result = self.get_task_result(last_task_id, result_tasks)
-                    if last_result:
-                        return last_result.raw
-                    
-        return results
+        return self._final_output(return_dict)
 
     @overload
     def run(self, content: Any = None, *, return_dict: Literal[True], **kwargs: Any) -> Dict[str, Any]: ...
@@ -4794,6 +4779,30 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return self._planning_agent
     
+    def _plan_arguments(self, create, request, context, verbose) -> Dict[str, Any]:
+        """Arguments of ``create``; the first task's description stands in for a missing request."""
+        if request is None and self.tasks:
+            request = next(iter(self.tasks.values())).description
+
+        from ..planning.planner import _accepts_verbose
+
+        plan_kwargs = {
+            "request": request,
+            "agents": self.agents,
+            "tasks": list(self.tasks.values()),
+            "context": context,
+        }
+        if _accepts_verbose(create):
+            plan_kwargs["verbose"] = verbose
+        return plan_kwargs
+
+    def _adopt_plan(self, plan):
+        """Make ``plan`` the current plan, with its todo list."""
+        from ..planning import TodoList
+        self._current_plan = plan
+        self._todo_list = TodoList.from_plan(plan)
+        return plan
+
     async def _create_plan(
         self,
         request: str = None,
@@ -4815,30 +4824,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         if planner is None:
             return None
             
-        # Use first task description as request if not provided
-        if request is None and self.tasks:
-            first_task = list(self.tasks.values())[0]
-            request = first_task.description
-            
-        from ..planning.planner import _accepts_verbose
-
-        plan_kwargs = {
-            "request": request,
-            "agents": self.agents,
-            "tasks": list(self.tasks.values()),
-            "context": context,
-        }
-        if _accepts_verbose(planner.create_plan):
-            plan_kwargs["verbose"] = verbose
-        plan = await planner.create_plan(**plan_kwargs)
-        
-        self._current_plan = plan
-        
-        # Create todo list from plan
-        from ..planning import TodoList
-        self._todo_list = TodoList.from_plan(plan)
-        
-        return plan
+        return self._adopt_plan(await planner.create_plan(
+            **self._plan_arguments(planner.create_plan, request, context, verbose)))
     
     def _create_plan_sync(
         self,
@@ -4861,30 +4848,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         if planner is None:
             return None
             
-        # Use first task description as request if not provided
-        if request is None and self.tasks:
-            first_task = list(self.tasks.values())[0]
-            request = first_task.description
-            
-        from ..planning.planner import _accepts_verbose
-
-        plan_kwargs = {
-            "request": request,
-            "agents": self.agents,
-            "tasks": list(self.tasks.values()),
-            "context": context,
-        }
-        if _accepts_verbose(planner.create_plan_sync):
-            plan_kwargs["verbose"] = verbose
-        plan = planner.create_plan_sync(**plan_kwargs)
-        
-        self._current_plan = plan
-        
-        # Create todo list from plan
-        from ..planning import TodoList
-        self._todo_list = TodoList.from_plan(plan)
-        
-        return plan
+        return self._adopt_plan(planner.create_plan_sync(
+            **self._plan_arguments(planner.create_plan_sync, request, context, verbose)))
     
     async def _request_approval(self, plan):
         """
@@ -4963,6 +4928,23 @@ class AgentTeam(SpawnAnnounceProtocol):
             return result
         return False
     
+    def _emit_plan_created(self) -> None:
+        """Tell trace observers about the plan. Never raises."""
+        try:
+            from ..trace.protocol import get_default_emitter, ActionEvent
+            import time
+
+            emitter = get_default_emitter()
+            if emitter and emitter.enabled:
+                emitter.emit(ActionEvent(
+                    event_type="plan_created",
+                    timestamp=time.time(),
+                    agent_name="PlanningAgent",
+                    metadata={"plan": self._todo_list.to_markdown()}
+                ))
+        except Exception:
+            logger.debug("Could not emit plan_created trace event", exc_info=True)
+
     def _run_with_planning(self, *, show_progress: Optional[bool] = None):
         """
         Run tasks with planning mode enabled.
@@ -5040,21 +5022,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 border_style="cyan"
             ))
         
-        # Emit planning event for trace observers
-        try:
-            from ..trace.protocol import get_default_emitter, ActionEvent
-            import time
-            
-            emitter = get_default_emitter()
-            if emitter and emitter.enabled:
-                emitter.emit(ActionEvent(
-                    event_type="plan_created",
-                    timestamp=time.time(),
-                    agent_name="PlanningAgent",
-                    metadata={"plan": self._todo_list.to_markdown()}
-                ))
-        except Exception:
-            logger.debug("Could not emit plan_created trace event", exc_info=True)
+        self._emit_plan_created()
         
         # Step 4: Create proper Task objects from plan steps
         show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
@@ -5227,19 +5195,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..planning import TodoList
         self._todo_list = TodoList.from_plan(plan)
 
-        try:
-            from ..trace.protocol import get_default_emitter, ActionEvent
-            import time as _time
-            emitter = get_default_emitter()
-            if emitter and emitter.enabled:
-                emitter.emit(ActionEvent(
-                    event_type="plan_created",
-                    timestamp=_time.time(),
-                    agent_name="PlanningAgent",
-                    metadata={"plan": self._todo_list.to_markdown()}
-                ))
-        except Exception:
-            logger.debug("Could not emit plan_created trace event", exc_info=True)
+        self._emit_plan_created()
 
         self._team_stopped = False
         self._graceful_after_stop = set()
