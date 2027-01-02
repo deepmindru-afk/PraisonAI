@@ -16,26 +16,10 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from ..llm.model_capabilities import normalize_litellm_params as _normalize_litellm_params
 from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model, resolve_provider
 
 logger = get_logger(__name__)
-
-
-def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize litellm completion kwargs via the shared Chat Completions helper."""
-    from ..llm.model_capabilities import is_gpt6_luna_model
-    from ..llm.openai_client import _normalize_chat_params
-
-    _normalize_chat_params(params)
-    if "reasoning_effort" in params:
-        allowed = list(params.get("allowed_openai_params") or [])
-        if "reasoning_effort" not in allowed:
-            allowed.append("reasoning_effort")
-        params["allowed_openai_params"] = allowed
-        if is_gpt6_luna_model(params.get("model") or ""):
-            # A LiteLLM whose model list predates Luna refuses any temperature.
-            params.setdefault("drop_params", True)
-    return params
 
 
 def _import_litellm(

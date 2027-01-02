@@ -146,14 +146,14 @@ class CodeAgent:
         kwargs: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Build and normalize litellm completion kwargs for the target model."""
-        from ..eval.grader import _normalize_litellm_params
+        from ..llm.model_capabilities import normalize_litellm_params
 
         params: Dict[str, Any] = {
             "model": kwargs.get("model") or self.llm,
             "messages": messages,
             **{k: v for k, v in kwargs.items() if k != "model"},
         }
-        return _normalize_litellm_params(params)
+        return normalize_litellm_params(params)
 
     def _ask(
         self,

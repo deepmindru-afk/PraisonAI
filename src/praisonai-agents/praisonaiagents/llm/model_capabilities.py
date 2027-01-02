@@ -484,6 +484,31 @@ def is_gpt6_model(model_name: str) -> bool:
     return model == "gpt-6" or model.startswith(("gpt-6-", "gpt-6."))
 
 
+def normalize_litellm_params(params: dict, *, luna_effort: str | None = None) -> dict:
+    """Fit the parameters of a direct ``litellm.completion`` call to its model, in place.
+
+    The shared Chat Completions rule, plus what LiteLLM itself needs to let a
+    reasoning effort through. ``luna_effort`` is the effort for GPT-6 Luna when
+    ``params`` names none: Luna reasons by default, which spends the output
+    limit and refuses sampling parameters.
+    """
+    from .openai_client import _normalize_chat_params
+
+    is_luna = is_gpt6_luna_model(params.get("model") or "")
+    if is_luna and luna_effort is not None:
+        params.setdefault("reasoning_effort", luna_effort)
+    _normalize_chat_params(params)
+    if "reasoning_effort" in params:
+        allowed = list(params.get("allowed_openai_params") or [])
+        if "reasoning_effort" not in allowed:
+            allowed.append("reasoning_effort")
+        params["allowed_openai_params"] = allowed
+        if is_luna:
+            # A LiteLLM whose model list predates Luna refuses any temperature.
+            params.setdefault("drop_params", True)
+    return params
+
+
 def _normalize_gpt6_reasoning_effort(effort: str, model_name: str) -> str | None:
     """Translate explicit GPT-6 aliases for Chat Completions and Responses."""
     level = effort.strip().lower()

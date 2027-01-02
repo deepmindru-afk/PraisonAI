@@ -588,29 +588,14 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 """
         
         try:
-            from praisonaiagents.llm.model_capabilities import (
-                is_gpt6_luna_model,
-                is_reasoning_model,
-            )
+            from praisonaiagents.llm.model_capabilities import normalize_litellm_params
 
-            completion_kwargs: Dict[str, Any] = {
+            response = litellm.completion(**normalize_litellm_params({
                 "model": self.model,
                 "messages": [{"role": "user", "content": prompt}],
-            }
-            if is_gpt6_luna_model(self.model):
-                completion_kwargs["temperature"] = self.temperature
-                completion_kwargs["reasoning_effort"] = "none"
-                completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
-                # A LiteLLM whose model list predates Luna refuses the temperature.
-                completion_kwargs["drop_params"] = True
-                completion_kwargs["max_completion_tokens"] = 2000
-            elif is_reasoning_model(self.model):
-                completion_kwargs["max_completion_tokens"] = 2000
-            else:
-                completion_kwargs["temperature"] = self.temperature
-                completion_kwargs["max_tokens"] = 2000
-
-            response = litellm.completion(**completion_kwargs)
+                "temperature": self.temperature,
+                "max_tokens": 2000,
+            }, luna_effort="none"))
             
             yaml_content = response.choices[0].message.content or ""
             

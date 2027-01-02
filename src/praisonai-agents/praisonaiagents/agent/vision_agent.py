@@ -144,11 +144,12 @@ class VisionAgent(_MediaAgentHelpers):
         sampling parameters, so it runs with ``reasoning_effort="none"`` unless
         the caller asked for another level.
         """
-        from ..llm.model_capabilities import is_gpt6_luna_model
+        from ..llm.model_capabilities import (
+            is_gpt6_luna_model,
+            normalize_litellm_params,
+        )
         if is_gpt6_luna_model(params["model"]):
-            from ..eval.grader import _normalize_litellm_params
-            params.setdefault("reasoning_effort", "none")
-            _normalize_litellm_params(params)
+            normalize_litellm_params(params, luna_effort="none")
         return params
     
     def _build_image_content(self, image: str, detail: Optional[str] = None) -> Dict[str, Any]:

@@ -2617,21 +2617,14 @@ class Memory(MemoryCoreMixin):
                     _endpoint_kwargs["api_base"] = _configured_base_url
                     _endpoint_kwargs["api_key"] = _configured_api_key or "local"
 
-                from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
-                _call_kwargs = {
+                from ..llm.model_capabilities import normalize_litellm_params
+                _call_kwargs = normalize_litellm_params({
                     "model": model_name,
                     "messages": messages,
                     "response_format": {"type": "json_object"},
+                    "temperature": 0.3,
                     **_endpoint_kwargs,
-                }
-                if is_gpt6_luna_model(model_name):
-                    _call_kwargs["temperature"] = 0.3
-                    _call_kwargs["reasoning_effort"] = "none"
-                    _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
-                    # A LiteLLM whose model list predates Luna refuses the temperature.
-                    _call_kwargs["drop_params"] = True
-                elif not is_reasoning_model(model_name):
-                    _call_kwargs["temperature"] = 0.3
+                })
                 response = litellm.completion(**_call_kwargs)
             elif use_direct_openai or importlib.util.find_spec("openai") is not None:
                 from ..llm.openai_client import OpenAIClient, get_openai_client
