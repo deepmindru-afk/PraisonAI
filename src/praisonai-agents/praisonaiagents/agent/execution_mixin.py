@@ -39,6 +39,8 @@ _PLANNING_FAILED = "planning_failed"
 _CUT_REASONS = ("timeout", "cancelled")
 # The caller's schema describes the final answer of a plan, not each step.
 _NO_OUTPUT_SCHEMA = {"output_json": None, "output_pydantic": None}
+# The planner's reply when a limit ended its turn: without steps the request runs directly.
+_NO_PLAN = '{"steps": []}'
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
 
 
@@ -907,14 +909,17 @@ class ExecutionMixin:
         return response
 
     def _ask_planner_agent(self, planner, request):
-        """Plan with the planner's own agent, which has the planning tools."""
+        """Plan with the planner's own agent, which has the planning tools, under this agent's tool rules."""
+        from .chat_mixin import _run_is_over
         from .run_outcome import PROVIDER_BLOCK_REASONS
+        from .tool_execution import route_tool_policy
 
         messages = self._custom_llm_hook_messages(request)
         req_verbose = request.get("verbose")
         effective_verbose = bool(self.verbose) if req_verbose is None else bool(req_verbose)
         agent = planner._get_agent(verbose=effective_verbose)
-        agent._charge_to(self)  # each time: the budget may have changed
+        agent._follow_tool_rules_of(self)  # each time: a host may have changed them
+        agent._charge_to(self)  # and the budget
 
         def middleware(**options):
             """This agent's model hooks for a turn of the research agent, whose reply is a plan."""
@@ -922,10 +927,18 @@ class ExecutionMixin:
             return hooks and hooks.for_helper(options.get("model") or planner.llm_model)
 
         agent._model_middleware = middleware
+        _, policy = route_tool_policy.get() or (None, None)  # of a gateway route or a scheduled job
+        scope = {} if policy is None else {"tools": policy.filter_tools(planner.tools)}
         try:
-            reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+            reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages), **scope)
             last_error = agent._last_error
             last_stop_reason = agent.last_stop_reason
+            if last_stop_reason == "cancelled":  # the reply is a notice: no step may start
+                raise InterruptedError(reply or "Task interrupted")
+        except InterruptedError:
+            if not _run_is_over():  # else nobody waits, and the run has recorded why it ended
+                self._last_stop_reason = "cancelled"
+            raise
         finally:
             if agent is not planner._agent and hasattr(agent, "close"):
                 agent.close()
@@ -934,6 +947,8 @@ class ExecutionMixin:
                 raise last_error  # a failed request or model hook, not a plan
             if last_stop_reason in PROVIDER_BLOCK_REASONS:
                 self._last_stop_reason = last_stop_reason
+        if last_stop_reason == "max_steps" and '"steps"' not in (reply or ""):
+            return _NO_PLAN
         return reply
 
     def _planning_text(self, request):
@@ -1174,6 +1189,8 @@ class ExecutionMixin:
                     return None
         if turn.blocked or not response:
             return failed(None, "The planning model did not produce a plan")
+        if response == _NO_PLAN:
+            return await execute_prompt(prompt)
 
         plan = planner._parse_plan_response(response)
         if not plan.steps:

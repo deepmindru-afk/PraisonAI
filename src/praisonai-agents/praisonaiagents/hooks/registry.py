@@ -4,6 +4,7 @@ Hook Registry for PraisonAI Agents.
 Manages registration and lookup of hooks for different events.
 """
 
+import copy
 import inspect
 import threading
 from praisonaiagents._logging import get_logger
@@ -288,6 +289,13 @@ class HookRegistry:
         with self._lock:
             return any(h.enabled for h in self._hooks.get(event, ()))
     
+    def without(self, *events: HookEvent) -> "HookRegistry":
+        """A copy of this registry that has no hooks for *events*."""
+        other = copy.copy(self)
+        with self._lock:
+            other._hooks = {event: [] if event in events else list(hooks) for event, hooks in self._hooks.items()}
+        return other
+
     def clear(self, event: Optional[HookEvent] = None):
         """
         Clear all hooks or hooks for a specific event.

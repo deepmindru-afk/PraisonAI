@@ -2889,6 +2889,7 @@ Your Role: {self.role}
         fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
         # Memory connections and approvals stay the source's: a collected fork must not release them.
         fork._closed = True
+        fork._planning_agent = None  # its planner follows the fork's own settings
         fork.__chat_history_state = AsyncSafeState(list(self.chat_history))
         return fork
 

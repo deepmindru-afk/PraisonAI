@@ -1437,9 +1437,42 @@ _CONNECTION_TEXT = re.compile(
 )
 
 
+# What decides whether and how a tool of an agent runs, for ``_follow_tool_rules_of``.
+_TOOL_RULES = (
+    "name",  # hooks, permission rules and approval backends can be meant for one agent
+    "_hooks", "_middleware_manager",
+    "_approval_config", "_approval_backend", "_approve_all_tools", "_approval_timeout", "_approval_permissions",
+    "_perm_allow", "_perm_deny", "_permission_manager", "_permission_mode", "_workspace",
+    "_policy", "_tool_call_guardrails", "_tool_result_guardrails", "_tool_validator",
+    "_tool_config", "_tool_timeout", "_tool_retry_policy", "_artifact_store", "tool_output_limit",
+    "execution", "_execution_config", "max_iter", "max_retry_limit", "_loop_detector_config",
+    "interrupt_controller",
+)
+
+
 class ToolExecutionMixin:
     """Mixin providing toolexecution methods for the Agent class."""
-    
+
+    def _follow_tool_rules_of(self, owner):
+        """Run this helper agent's tools under the hooks, approvals, permissions and tool limits of *owner*.
+
+        Call it before each turn of the helper: the settings of *owner* can change at any time.
+        """
+        from ..hooks import HookEvent, get_default_registry
+
+        for name in _TOOL_RULES:
+            if hasattr(owner, name):
+                setattr(self, name, getattr(owner, name))
+        runner = owner._hook_runner
+        if runner.registry is not get_default_registry():
+            # The owner runs its turn hooks for this turn itself.
+            runner = copy.copy(runner)
+            runner._registry = runner.registry.without(
+                HookEvent.BEFORE_AGENT, HookEvent.AFTER_AGENT, HookEvent.BEFORE_LLM, HookEvent.AFTER_LLM)
+        self._Agent__hook_runner = runner
+        if self.execution is not None:  # the limits, not the journal: this is not the owner's durable run
+            self.execution = dataclasses.replace(self.execution, durable=False, resume_run_id=None)
+
     def _register_artifact_tools(self):
         """Register artifact retrieval tools when artifacts are first created."""
         try:
