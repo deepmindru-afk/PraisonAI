@@ -3,6 +3,7 @@
 import argparse
 import os
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -55,23 +56,17 @@ def test_profiled_chat_honours_verbose(monkeypatch, verbose, output):
 
 
 def test_app_does_not_claim_auto_reload(monkeypatch):
-    class _AgentOS:
-        def __init__(self, **kwargs):
-            pass
-
-        def serve(self):
-            pass
-
     monkeypatch.setattr(
-        "praisonai_code._wrapper_bridge.get_wrapper_attr", lambda module, name: _AgentOS
+        "praisonai_code._wrapper_bridge.get_wrapper_attr", lambda module, name: object()
     )
     command = app_module.LazyCommandGroup()._get_app_command()
 
     result = CliRunner().invoke(command, ["--reload"])
 
-    assert result.exit_code == 0, result.output
+    # The stand-in only prints the install hint, so it starts and claims nothing.
+    assert result.exit_code == 1, result.output
+    assert "pip install" in click.unstyle(result.output)
     assert "Auto-reload enabled" not in result.output
-    assert "no effect" in result.output
     (reload_option,) = [p for p in command.params if p.name == "reload"]
     assert "no effect" in reload_option.help
 
