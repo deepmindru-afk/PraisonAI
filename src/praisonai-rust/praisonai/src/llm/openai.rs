@@ -12,7 +12,7 @@ use super::noted::without_ours;
 use super::output::instruction;
 use super::reply::{read_reply, refused, StreamedReply};
 use super::strict::is_strict;
-use super::{LlmConfig, LlmRequest, LlmResponse, Message, OutputSchema};
+use super::{LlmConfig, LlmRequest, LlmResponse, Message, OutputSchema, PromptCacheConfig};
 use crate::error::LlmFailure;
 use crate::tools::ToolDefinition;
 
@@ -341,6 +341,16 @@ fn request_body(
         }
     }
 
+    if let Some(cache) = config.prompt_cache.as_ref() {
+        let (key, retention) = cache.openai_fields();
+        if let Some(key) = key {
+            body["prompt_cache_key"] = serde_json::json!(key);
+        }
+        if let Some(retention) = retention {
+            body["prompt_cache_retention"] = serde_json::json!(retention);
+        }
+    }
+
     body
 }
 
@@ -422,6 +432,10 @@ struct FastChatRequest<'a> {
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<FastStreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<&'a str>,
 }
 
 fn messages_need_scrubbing(messages: &[Message], is_official: bool) -> bool {
@@ -482,6 +496,10 @@ impl Wire for ChatCompletions {
                 })
                 .collect()
         });
+        let (prompt_cache_key, prompt_cache_retention) = config
+            .prompt_cache
+            .as_ref()
+            .map_or((None, None), PromptCacheConfig::openai_fields);
         let body = FastChatRequest {
             model,
             messages: request.messages,
@@ -494,6 +512,8 @@ impl Wire for ChatCompletions {
             stream_options: stream.then_some(FastStreamOptions {
                 include_usage: true,
             }),
+            prompt_cache_key,
+            prompt_cache_retention,
         };
         Some(serde_json::to_vec(&body).map_err(|error| {
             let problem = format!("the request cannot be written as JSON: {error}");
@@ -1584,5 +1604,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prompt_cache_fields_on_chat_completions() {
+        let messages = [Message::user("Hi")];
+        let base_cfg = LlmConfig::new("gpt-4o-mini").api_key("sk-test");
+        let (_, unset) = prepare(base_cfg.clone(), &messages);
+        let (_, off) = prepare(
+            base_cfg.clone().with_prompt_cache(
+                PromptCacheConfig::default()
+                    .with_key("ignored")
+                    .with_retention("24h"),
+            ),
+            &messages,
+        );
+        assert_eq!(unset, off);
+        assert!(off.get("prompt_cache_key").is_none());
+        assert!(off.get("prompt_cache_retention").is_none());
+
+        // Extended1h TTL alone must NOT synthesize an invalid OpenAI retention value.
+        let (_, ttl_only) = prepare(
+            base_cfg.clone().with_prompt_cache(
+                PromptCacheConfig::automatic().with_ttl(super::super::CacheTtl::Extended1h),
+            ),
+            &messages,
+        );
+        assert!(ttl_only.get("prompt_cache_key").is_none());
+        assert!(ttl_only.get("prompt_cache_retention").is_none());
+
+        // Explicit key and retention are emitted in both value body and fast body_bytes paths.
+        let cfg = base_cfg.with_prompt_cache(
+            PromptCacheConfig::automatic()
+                .with_key("agent-prefix-v1")
+                .with_retention("24h"),
+        );
+        let endpoint = Endpoint::of(
+            &OPENAI,
+            Some("https://api.openai.com/v1"),
+            &["chat", "completions"],
+            Some("sk-test"),
+            cfg.connect_timeout,
+            false,
+        )
+        .unwrap();
+        let req = LlmRequest::new(&messages, None);
+        let via_value = ChatCompletions::body(&cfg, req, &endpoint, false).unwrap();
+        let raw = ChatCompletions::body_bytes(&cfg, req, &endpoint, false)
+            .expect("fast path should run")
+            .unwrap();
+        let via_bytes: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(via_value["prompt_cache_key"], json!("agent-prefix-v1"));
+        assert_eq!(via_value["prompt_cache_retention"], json!("24h"));
+        assert_eq!(via_bytes["prompt_cache_key"], json!("agent-prefix-v1"));
+        assert_eq!(via_bytes["prompt_cache_retention"], json!("24h"));
     }
 }

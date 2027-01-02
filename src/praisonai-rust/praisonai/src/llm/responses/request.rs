@@ -90,6 +90,15 @@ pub(super) fn body(
     if let Some(limit) = config.max_tokens {
         body.insert("max_output_tokens".into(), limit.into());
     }
+    if let Some(cache) = config.prompt_cache.as_ref() {
+        let (key, retention) = cache.openai_fields();
+        if let Some(key) = key {
+            body.insert("prompt_cache_key".into(), key.into());
+        }
+        if let Some(retention) = retention {
+            body.insert("prompt_cache_retention".into(), retention.into());
+        }
+    }
     if let Some(output) = request.output {
         match json_schema(output, endpoint.is_official())? {
             Some(mut format) => {
@@ -1040,5 +1049,47 @@ mod tests {
         let error = provider.chat(&[Message::user("Hi")], None).await;
         assert_eq!(error.unwrap_err().llm_failure().unwrap().kind, NotFound);
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn prompt_cache_fields_on_responses_api() {
+        use super::super::super::{CacheTtl, PromptCacheConfig};
+
+        let messages = [Message::user("Hi")];
+        let request = LlmRequest::new(&messages, None);
+
+        let unset = body_of(config("gpt-6-luna", OFFICIAL), request);
+        let off = body_of(
+            config("gpt-6-luna", OFFICIAL).with_prompt_cache(
+                PromptCacheConfig::default()
+                    .with_key("ignored")
+                    .with_retention("24h"),
+            ),
+            request,
+        );
+        assert_eq!(unset, off);
+        assert!(off.get("prompt_cache_key").is_none());
+        assert!(off.get("prompt_cache_retention").is_none());
+
+        // Extended1h TTL alone must NOT emit an invalid OpenAI prompt_cache_retention.
+        let ttl_only = body_of(
+            config("gpt-6-luna", OFFICIAL).with_prompt_cache(
+                PromptCacheConfig::automatic().with_ttl(CacheTtl::Extended1h),
+            ),
+            request,
+        );
+        assert!(ttl_only.get("prompt_cache_key").is_none());
+        assert!(ttl_only.get("prompt_cache_retention").is_none());
+
+        let configured = body_of(
+            config("gpt-6-luna", OFFICIAL).with_prompt_cache(
+                PromptCacheConfig::automatic()
+                    .with_key("resp-cache-1")
+                    .with_retention("in_memory"),
+            ),
+            request,
+        );
+        assert_eq!(configured["prompt_cache_key"], json!("resp-cache-1"));
+        assert_eq!(configured["prompt_cache_retention"], json!("in_memory"));
     }
 }

@@ -11,7 +11,8 @@ use super::http::Service;
 use super::noted::{replay, Notes, Part};
 use super::reply::{invalid, refused, PartialCall, Reply};
 use super::{
-    ImageInput, LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message, Role, ToolCall, Usage,
+    CacheTtl, ImageInput, LlmConfig, LlmEvent, LlmRequest, LlmResponse, Message,
+    PromptCacheConfig, PromptCacheMode, Role, ToolCall, Usage,
 };
 use crate::error::{LlmErrorKind, LlmFailure};
 use crate::tools::ToolDefinition;
@@ -158,6 +159,9 @@ impl Wire for Messages {
         if stream {
             body["stream"] = true.into();
         }
+        if let Some(cache) = config.prompt_cache.as_ref() {
+            apply_prompt_cache(&mut body, cache);
+        }
         Ok(body)
     }
 
@@ -187,6 +191,80 @@ fn without_vendor(model: &str) -> &str {
         Some((vendor, name)) if vendor.eq_ignore_ascii_case("anthropic") => name,
         _ => model,
     }
+}
+
+/// Maximum number of `cache_control` breakpoints allowed by Anthropic's Messages API.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+fn cache_control_value(ttl: Option<CacheTtl>) -> Value {
+    match ttl.and_then(CacheTtl::anthropic_ttl) {
+        Some(ttl) => json!({"type": "ephemeral", "ttl": ttl}),
+        None => json!({"type": "ephemeral"}),
+    }
+}
+
+fn apply_prompt_cache(body: &mut Value, cache: &PromptCacheConfig) {
+    if !cache.is_enabled() {
+        return;
+    }
+    let cc = cache_control_value(cache.ttl);
+    match cache.mode {
+        PromptCacheMode::Off => {}
+        PromptCacheMode::Automatic => {
+            body["cache_control"] = cc;
+        }
+        PromptCacheMode::Explicit => {
+            let _ = place_explicit_breakpoints(body, &cc);
+        }
+    }
+}
+
+fn place_explicit_breakpoints(body: &mut Value, cc: &Value) -> usize {
+    let mut placed = 0usize;
+    // Prefix order: tools -> system -> penultimate user/tool turn, never exceeding 4 breakpoints.
+    if placed < MAX_CACHE_BREAKPOINTS {
+        if let Some(last_tool) = body
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .and_then(|tools| tools.last_mut())
+            .and_then(Value::as_object_mut)
+        {
+            last_tool.insert("cache_control".into(), cc.clone());
+            placed += 1;
+        }
+    }
+    if placed < MAX_CACHE_BREAKPOINTS {
+        if let Some(Value::String(system_text)) = body.get("system") {
+            if !system_text.is_empty() {
+                let blocks = json!([{
+                    "type": "text",
+                    "text": system_text,
+                    "cache_control": cc,
+                }]);
+                body["system"] = blocks;
+                placed += 1;
+            }
+        }
+    }
+    if placed < MAX_CACHE_BREAKPOINTS {
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            if let Some((_, earlier)) = messages.split_last_mut() {
+                if let Some(last_block) = earlier
+                    .iter_mut()
+                    .rev()
+                    .find(|turn| turn.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|turn| turn.get_mut("content"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|blocks| blocks.last_mut())
+                    .and_then(Value::as_object_mut)
+                {
+                    last_block.insert("cache_control".into(), cc.clone());
+                    placed += 1;
+                }
+            }
+        }
+    }
+    placed
 }
 
 // --- the request -------------------------------------------------------------
@@ -1469,5 +1547,141 @@ mod tests {
             assert_eq!(failure.kind, InvalidResponse);
             assert_eq!(server.requests().len(), attempts);
         }
+    }
+
+    fn count_cache_control(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                let here = usize::from(map.contains_key("cache_control"));
+                here + map.values().map(count_cache_control).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count_cache_control).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn prompt_cache_off_is_identical_to_unset() {
+        let messages = [Message::system("Sys"), Message::user("Hi")];
+        let request = LlmRequest::new(&messages, None);
+        let (_, unset) = prepare(config(OFFICIAL), request, false);
+        let (_, off) = prepare(
+            config(OFFICIAL).with_prompt_cache(PromptCacheConfig::default()),
+            request,
+            false,
+        );
+        assert_eq!(unset, off);
+        assert_eq!(count_cache_control(&off), 0);
+        assert!(off.get("cache_control").is_none());
+        assert_eq!(off["system"], json!("Sys"));
+    }
+
+    #[test]
+    fn prompt_cache_automatic_sets_top_level_cache_control() {
+        let messages = [Message::system("Sys"), Message::user("Hi")];
+        let request = LlmRequest::new(&messages, None);
+
+        let (_, default_ttl) = prepare(
+            config(OFFICIAL).with_prompt_cache(PromptCacheConfig::automatic()),
+            request,
+            false,
+        );
+        assert_eq!(default_ttl["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(default_ttl["system"], json!("Sys"));
+        assert_eq!(count_cache_control(&default_ttl), 1);
+
+        let (_, ephemeral_5m) = prepare(
+            config(OFFICIAL)
+                .with_prompt_cache(PromptCacheConfig::automatic().with_ttl(CacheTtl::Ephemeral5m)),
+            request,
+            false,
+        );
+        assert_eq!(ephemeral_5m["cache_control"], json!({"type": "ephemeral"}));
+
+        let (_, extended_1h) = prepare(
+            config(OFFICIAL)
+                .with_prompt_cache(PromptCacheConfig::automatic().with_ttl(CacheTtl::Extended1h)),
+            request,
+            false,
+        );
+        assert_eq!(
+            extended_1h["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn prompt_cache_explicit_places_breakpoints_in_prefix_order_within_limit() {
+        let tools = [
+            ToolDefinition {
+                name: "first".into(),
+                description: "first tool".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+            ToolDefinition {
+                name: "second".into(),
+                description: "second tool".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+        ];
+        let mut assistant_call = Message::assistant("Calling");
+        assistant_call.tool_calls = Some(vec![ToolCall::new("c1", "first", "{}")]);
+        let messages = [
+            Message::system("You are helpful."),
+            Message::user("Turn 1"),
+            assistant_call,
+            Message::tool("c1", "tool output"),
+            Message::assistant("Turn 2 reply"),
+            Message::user("Turn 3"),
+        ];
+        let request = LlmRequest::new(&messages, Some(&tools));
+        let (_, body) = prepare(
+            config(OFFICIAL)
+                .with_prompt_cache(PromptCacheConfig::explicit().with_ttl(CacheTtl::Extended1h)),
+            request,
+            false,
+        );
+        let expected_cc = json!({"type": "ephemeral", "ttl": "1h"});
+
+        // No top-level cache_control in explicit mode.
+        assert!(body.get("cache_control").is_none());
+        // Last tool only.
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"], expected_cc);
+        // System string converted to text block array with cache_control.
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "You are helpful.",
+                "cache_control": expected_cc,
+            }])
+        );
+        // Penultimate user/tool turn is messages[2] (the tool_result turn before Turn 3).
+        assert!(body["messages"][0]["content"][0].get("cache_control").is_none());
+        assert_eq!(body["messages"][2]["role"], json!("user"));
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"],
+            expected_cc
+        );
+        assert!(body["messages"][4]["content"][0].get("cache_control").is_none());
+        // Strictly within Anthropic's 4-breakpoint maximum.
+        let total = count_cache_control(&body);
+        assert_eq!(total, 3);
+        assert!(total <= MAX_CACHE_BREAKPOINTS);
+    }
+
+    #[test]
+    fn prompt_cache_explicit_single_turn_skips_message_breakpoint_and_empty_system() {
+        let messages = [Message::user("Only turn")];
+        let request = LlmRequest::new(&messages, None);
+        let (_, body) = prepare(
+            config(OFFICIAL).with_prompt_cache(PromptCacheConfig::explicit()),
+            request,
+            false,
+        );
+        assert!(body.get("system").is_none());
+        assert!(body["messages"][0]["content"][0].get("cache_control").is_none());
+        assert_eq!(count_cache_control(&body), 0);
     }
 }

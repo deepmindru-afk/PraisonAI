@@ -6,7 +6,7 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 435,
-    "rustFeatures": 733,
+    "rustFeatures": 736,
     "gapCount": 152,
     "parityPercentage": 65.1
   },
@@ -528,6 +528,7 @@
       "BudgetLevel",
       "CACHING_PRESETS",
       "CONTEXT_PRESETS",
+      "CacheTtl",
       "CachingConfig",
       "CachingPreset",
       "CallbackApprover",
@@ -835,6 +836,8 @@
       "PraisonColors",
       "PraisonConfig",
       "Process",
+      "PromptCacheConfig",
+      "PromptCacheMode",
       "PromptExpanderAgent",
       "PromptExpanderAgentBuilder",
       "PromptExpanderConfig",
@@ -1912,6 +1915,7 @@
       ],
       "llm": [
         "AnthropicProvider",
+        "CacheTtl",
         "GeminiProvider",
         "ImageInput",
         "LlmConfig",
@@ -1925,6 +1929,8 @@
         "OpenAiProvider",
         "OpenAiResponsesProvider",
         "OutputSchema",
+        "PromptCacheConfig",
+        "PromptCacheMode",
         "Role",
         "ToolCall",
         "ToolCallFunction",

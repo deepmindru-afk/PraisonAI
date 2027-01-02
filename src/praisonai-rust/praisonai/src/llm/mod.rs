@@ -358,6 +358,127 @@ impl Usage {
 /// Default LLM model name used by `LlmConfig::default()`.
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 
+/// Time-to-live for provider prompt cache entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CacheTtl {
+    /// Short-lived ephemeral cache (Anthropic default: 5 minutes).
+    #[default]
+    #[serde(rename = "5m", alias = "ephemeral_5m")]
+    Ephemeral5m,
+    /// Extended cache lifetime (Anthropic: 1 hour).
+    #[serde(rename = "1h", alias = "extended_1h")]
+    Extended1h,
+}
+
+impl CacheTtl {
+    /// Canonical duration label (`"5m"` or `"1h"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ephemeral5m => "5m",
+            Self::Extended1h => "1h",
+        }
+    }
+
+    /// Anthropic `cache_control.ttl` field value (`None` for default 5m, `Some("1h")` for 1h).
+    pub(crate) const fn anthropic_ttl(self) -> Option<&'static str> {
+        match self {
+            Self::Ephemeral5m => None,
+            Self::Extended1h => Some("1h"),
+        }
+    }
+}
+
+/// Prompt caching mode for provider requests.
+///
+/// Defaults to [`PromptCacheMode::Off`] so caching is strictly opt-in and leaves
+/// wire request bodies unchanged when unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PromptCacheMode {
+    /// Disabled (default): emit no prompt-caching parameters.
+    #[default]
+    Off,
+    /// Provider-managed automatic caching (e.g. Anthropic top-level `cache_control`).
+    Automatic,
+    /// Explicit cache breakpoints (e.g. Anthropic tools/system/messages `cache_control`).
+    Explicit,
+}
+
+/// Provider prompt caching configuration (Anthropic `cache_control`, OpenAI `prompt_cache_key` / `prompt_cache_retention`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PromptCacheConfig {
+    /// Caching strategy (`Off`, `Automatic`, or `Explicit`).
+    #[serde(default)]
+    pub mode: PromptCacheMode,
+    /// Optional cache entry TTL (used by Anthropic `cache_control`; not mapped to OpenAI retention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<CacheTtl>,
+    /// Optional routing key for OpenAI `prompt_cache_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    /// Optional retention policy for OpenAI `prompt_cache_retention` (e.g. `"in_memory"` or `"24h"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<String>,
+}
+
+impl PromptCacheConfig {
+    /// Create a configuration with [`PromptCacheMode::Automatic`].
+    pub fn automatic() -> Self {
+        Self {
+            mode: PromptCacheMode::Automatic,
+            ..Default::default()
+        }
+    }
+
+    /// Create a configuration with [`PromptCacheMode::Explicit`].
+    pub fn explicit() -> Self {
+        Self {
+            mode: PromptCacheMode::Explicit,
+            ..Default::default()
+        }
+    }
+
+    /// Set the cache TTL (Anthropic `"5m"` / `"1h"`).
+    pub fn with_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Set the OpenAI `prompt_cache_key`.
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.cache_key = Some(key.into());
+        self
+    }
+
+    /// Set the OpenAI `prompt_cache_retention` (e.g. `"in_memory"` or `"24h"`).
+    pub fn with_retention(mut self, retention: impl Into<String>) -> Self {
+        self.retention = Some(retention.into());
+        self
+    }
+
+    /// Whether prompt caching is enabled (`mode != PromptCacheMode::Off`).
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.mode, PromptCacheMode::Off)
+    }
+
+    /// Non-empty OpenAI `(prompt_cache_key, prompt_cache_retention)` fields when enabled.
+    ///
+    /// Never translates `ttl` into an OpenAI retention string, because OpenAI only accepts
+    /// `"in_memory"` or `"24h"`.
+    pub(crate) fn openai_fields(&self) -> (Option<&str>, Option<&str>) {
+        if !self.is_enabled() {
+            return (None, None);
+        }
+        let key = self.cache_key.as_deref().filter(|k| !k.trim().is_empty());
+        let retention = self.retention.as_deref().filter(|r| !r.trim().is_empty());
+        (key, retention)
+    }
+}
+
 /// LLM configuration
 ///
 /// `Debug` output hides the API key. Serialized output contains it, so that a
@@ -438,6 +559,9 @@ pub struct LlmConfig {
     /// flight has a connection, and so an open file, of its own.
     #[serde(default)]
     pub http2: bool,
+    /// Optional provider prompt caching settings (opt-in; omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<PromptCacheConfig>,
 }
 
 fn default_temperature() -> f32 {
@@ -495,6 +619,7 @@ impl std::fmt::Debug for LlmConfig {
             stream_idle_timeout,
             max_retries,
             http2,
+            prompt_cache,
         } = self;
         f.debug_struct("LlmConfig")
             .field("model", model)
@@ -509,6 +634,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("stream_idle_timeout", stream_idle_timeout)
             .field("max_retries", max_retries)
             .field("http2", http2)
+            .field("prompt_cache", prompt_cache)
             .finish()
     }
 }
@@ -528,6 +654,7 @@ impl Default for LlmConfig {
             stream_idle_timeout: default_stream_idle_timeout(),
             max_retries: default_max_retries(),
             http2: false,
+            prompt_cache: None,
         }
     }
 }
@@ -609,6 +736,12 @@ impl LlmConfig {
     /// Set whether an `https` server may choose HTTP/2, see [`http2`](Self::http2)
     pub fn http2(mut self, allowed: bool) -> Self {
         self.http2 = allowed;
+        self
+    }
+
+    /// Configure provider prompt caching.
+    pub fn with_prompt_cache(mut self, cache: PromptCacheConfig) -> Self {
+        self.prompt_cache = Some(cache);
         self
     }
 }
@@ -938,6 +1071,39 @@ mod tests {
         let saved = serde_json::to_value(&all).unwrap();
         let loaded: LlmConfig = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), saved);
+    }
+
+    #[test]
+    fn prompt_cache_config_serde_round_trip_and_legacy_json() {
+        let base = LlmConfig::new("claude-opus-5-6");
+        let base_json = serde_json::to_value(&base).unwrap();
+        assert!(base_json.get("prompt_cache").is_none());
+
+        let legacy: LlmConfig = serde_json::from_str(r#"{"model":"gpt-6-luna"}"#).unwrap();
+        assert_eq!(legacy.prompt_cache, None);
+
+        let cache = PromptCacheConfig::explicit()
+            .with_ttl(CacheTtl::Extended1h)
+            .with_key("session-42")
+            .with_retention("24h");
+        let configured = LlmConfig::new("claude-opus-5-6").with_prompt_cache(cache.clone());
+        let saved = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            saved["prompt_cache"],
+            serde_json::json!({
+                "mode": "explicit",
+                "ttl": "1h",
+                "cache_key": "session-42",
+                "retention": "24h",
+            })
+        );
+        let loaded: LlmConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.prompt_cache, Some(cache));
+
+        assert_eq!(CacheTtl::Ephemeral5m.as_str(), "5m");
+        assert_eq!(CacheTtl::Extended1h.as_str(), "1h");
+        assert!(!PromptCacheConfig::default().is_enabled());
+        assert!(PromptCacheConfig::automatic().is_enabled());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 435 | **Rust Features:** 733 | **Parity:** 66.0%
+> **Python Features:** 435 | **Rust Features:** 736 | **Parity:** 66.0%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 435 |
-| Rust Features | 733 |
+| Rust Features | 736 |
 | **Actual Gap Count** | **148** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.0%** |
@@ -98,6 +98,7 @@
 - ✅ `BudgetLevel`
 - ✅ `CACHING_PRESETS`
 - ✅ `CONTEXT_PRESETS`
+- ✅ `CacheTtl`
 - ✅ `CachingConfig`
 - ✅ `CachingPreset`
 - ✅ `CallbackApprover`
@@ -405,6 +406,8 @@
 - ✅ `PraisonColors`
 - ✅ `PraisonConfig`
 - ✅ `Process`
+- ✅ `PromptCacheConfig`
+- ✅ `PromptCacheMode`
 - ✅ `PromptExpanderAgent`
 - ✅ `PromptExpanderAgentBuilder`
 - ✅ `PromptExpanderConfig`
