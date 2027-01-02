@@ -4,6 +4,7 @@ members = [
     "praisonai",
     "praisonai-derive",
     "praisonai-cli",
+    "praisonai-sqlite",
 ]
 
 [workspace.package]
