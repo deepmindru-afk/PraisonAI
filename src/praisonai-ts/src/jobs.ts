@@ -153,7 +153,8 @@ export class JobsClient {
   }
 
   /**
-   * Queues a run. Idempotency keys are shared across sessions on the server.
+   * Queues a run. Idempotency keys are shared across sessions on the server; a key held
+   * by a run with another `session_id` is rejected with HTTP 409.
    * @example
    * const submission = await jobs.submit({ prompt: 'Summarize this report' });
    */

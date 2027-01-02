@@ -333,7 +333,7 @@ What to know:
 
 Use `JobsClient` from TypeScript or JavaScript to call a running PraisonAI Jobs server. The default URL is `http://127.0.0.1:8005`. Set `baseUrl` to the server's public URL, including any reverse proxy path prefix before `/api/v1/runs`. If the server uses `PRAISONAI_JOBS_API_KEY`, pass the same key as `apiKey`.
 
-The server deduplicates idempotency keys across sessions. Use a distinct key for each intended run. The SDK rejects `idempotency_scope`.
+The server deduplicates idempotency keys across sessions. A repeated key returns the existing run only when `session_id` matches; otherwise the server answers 409 and starts nothing. Use a distinct key for each intended run. The SDK rejects `idempotency_scope`.
 
 The CLI uses `PRAISONAI_JOBS_URL` and `PRAISONAI_JOBS_API_KEY` for remote runs. See `praisonai-ts jobs remote --help` for all commands and connection flags.
 

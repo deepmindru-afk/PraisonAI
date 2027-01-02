@@ -35,6 +35,15 @@ def _resolve_framework(name: Optional[str]) -> str:
     return get_default_registry().resolve_or_default(name)
 
 
+def _require_same_session(existing: Job, session_id: Optional[str]) -> None:
+    """Answer 409 unless ``existing`` was submitted with this ``session_id``."""
+    if (existing.session_id or "") != (session_id or ""):
+        raise HTTPException(
+            status_code=409,
+            detail="This idempotency key belongs to another session; use a different key.",
+        )
+
+
 def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
     """
     Create the jobs API router.
@@ -65,12 +74,15 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         
         If an Idempotency-Key header is provided and a job with that key
         already exists, returns the existing job instead of creating a new one.
+        The request must carry the same session_id as that job (or omit it if
+        the job has none); otherwise the response is 409 Conflict.
         """
         # Check idempotency key
         effective_key = idempotency_key or body.idempotency_key
         if effective_key:
             existing = await store.get_by_idempotency_key(effective_key)
             if existing:
+                _require_same_session(existing, body.session_id)
                 logger.info(f"Returning existing job for idempotency key: {effective_key}")
                 base_url = str(request.base_url).rstrip("/")
                 poll_url = f"{base_url}/api/v1/runs/{existing.id}"
@@ -134,6 +146,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
                     headers={"Retry-After": str(int(exc.retry_after))},
                 ) from exc
         else:
+            _require_same_session(effective_job, body.session_id)
             job = effective_job
         
         # Build response with Location and Retry-After headers (RFC best practice)

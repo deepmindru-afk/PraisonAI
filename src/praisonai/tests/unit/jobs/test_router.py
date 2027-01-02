@@ -118,6 +118,57 @@ class TestSubmitEndpoint:
         # Should return the same job
         assert job_id1 == job_id2
 
+    @pytest.mark.parametrize("session_id", [None, "sess_a"])
+    def test_submit_job_idempotency_same_session(self, client, session_id):
+        """A repeated key from the same session returns the same job."""
+        body = {"prompt": "Test prompt", "session_id": session_id, "idempotency_key": "idem_same"}
+        first = client.post("/api/v1/runs", json=body)
+        second = client.post("/api/v1/runs", json=body)
+
+        assert second.status_code == 202
+        assert second.json()["job_id"] == first.json()["job_id"]
+
+    @pytest.mark.parametrize(
+        "first_session, second_session",
+        [("sess_a", "sess_b"), ("sess_a", None), (None, "sess_b")],
+    )
+    def test_submit_job_idempotency_other_session(self, client, first_session, second_session):
+        """A key held by one session answers 409 to another and starts nothing."""
+        headers = {"Idempotency-Key": "idem_other"}
+        first = client.post(
+            "/api/v1/runs", json={"prompt": "One", "session_id": first_session}, headers=headers
+        )
+        second = client.post(
+            "/api/v1/runs", json={"prompt": "Two", "session_id": second_session}, headers=headers
+        )
+
+        assert second.status_code == 409
+        assert first.json()["job_id"] not in second.text
+        assert "location" not in second.headers
+        assert client.get("/api/v1/runs").json()["total"] == 1
+
+    def test_submit_job_idempotency_other_session_concurrent(self, client, store, monkeypatch):
+        """The same rule holds when the key is taken between lookup and save."""
+        headers = {"Idempotency-Key": "idem_race"}
+        first = client.post(
+            "/api/v1/runs", json={"prompt": "One", "session_id": "sess_a"}, headers=headers
+        )
+        lookup = store.get_by_idempotency_key
+        calls = []
+
+        async def miss_once(key):
+            calls.append(key)
+            return None if len(calls) == 1 else await lookup(key)
+
+        monkeypatch.setattr(store, "get_by_idempotency_key", miss_once)
+        second = client.post(
+            "/api/v1/runs", json={"prompt": "Two", "session_id": "sess_b"}, headers=headers
+        )
+
+        assert len(calls) == 2
+        assert second.status_code == 409
+        assert first.json()["job_id"] not in second.text
+
 
 class TestRecipeFields:
     """Regression tests: recipe fields on /api/v1/runs must reach the executor.
