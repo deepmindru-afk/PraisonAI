@@ -391,6 +391,25 @@ class HookRunner:
             logger.warning("Hook '%s' returned a modified_input that cannot be used", hook.name)
             result.output = replace(result.output, modified_input=usable or None)
 
+    @staticmethod
+    def _settle_decision(hook: HookDefinition, event: HookEvent, result: HookExecutionResult) -> None:
+        """Turn a decision that nobody can carry out into a ``deny`` that says why."""
+        given = decision = getattr(result.output, "decision", None)
+        if isinstance(given, str):
+            # "approve" has always let the call through, so it still does
+            decision = given.strip().lower()
+            decision = "allow" if decision == "approve" else decision
+        if decision == "ask" and event not in (HookEvent.BEFORE_TOOL, HookEvent.ON_PERMISSION_ASK):
+            reason = f"Hook '{hook.name}' asks, but only a before_tool hook can ask a person"
+        elif decision not in (None, "allow", "deny", "block", "ask"):
+            reason = f"Hook '{hook.name}' returned the unknown decision {given!r}: use allow, deny, block or ask"
+        else:
+            if decision != given:
+                result.output = replace(result.output, decision=decision)
+            return
+        logger.warning(reason)
+        result.output = replace(result.output, decision="deny", reason=reason)
+
     async def _execute_single(
         self,
         hook: HookDefinition,
@@ -402,11 +421,13 @@ class HookRunner:
         
         try:
             if isinstance(hook, CommandHook):
-                return await self._execute_command_hook(hook, event, input_data, start_time)
+                result = await self._execute_command_hook(hook, event, input_data, start_time)
             elif isinstance(hook, FunctionHook):
-                return await self._execute_function_hook(hook, event, input_data, start_time)
+                result = await self._execute_function_hook(hook, event, input_data, start_time)
             else:
                 raise ValueError(f"Unknown hook type: {type(hook)}")
+            self._settle_decision(hook, event, result)
+            return result
         except Exception as e:
             duration = (time.time() - start_time) * 1000
             logger.warning(f"Hook '{hook.name}' failed: {e}")
@@ -642,6 +663,9 @@ class HookRunner:
                 result = HookResult.deny(result)
             elif isinstance(result, dict) and 'decision' in result:
                 result = HookResult(**result)
+            elif not isinstance(result, HookResult) and hasattr(result, "decision"):
+                # Such as a HookOutput or a PluginDecision
+                result = HookResult(decision=result.decision, reason=getattr(result, "reason", None))
             elif not isinstance(result, HookResult):
                 # Unknown type, treat as allow
                 result = HookResult.allow()
@@ -717,16 +741,16 @@ class HookRunner:
                     raise json.JSONDecodeError("not a JSON object", stdout, 0)
                 
                 decision = data.get("decision", "allow")
-                # Fail closed: valid JSON with an ``allow`` decision must not
+                # Fail closed: valid JSON that does not refuse must not
                 # bypass an unexpected exit code. A gating hook (BEFORE_TOOL)
                 # that prints allow-JSON but then crashes (e.g. exit 127) has
                 # not actually approved the call, so deny instead of allowing.
-                if decision == "allow" and not expected_exit:
+                if decision not in ("deny", "block") and not expected_exit:
                     return HookResult(
                         decision="deny",
                         reason=(
                             f"Hook exited with unexpected code {exit_code} "
-                            f"after emitting an allow decision: "
+                            f"after emitting an {decision or 'allow'} decision: "
                             f"{stderr.strip() or 'no stderr'}"
                         )
                     )
@@ -775,6 +799,12 @@ class HookRunner:
                 return True
         return False
     
+    @staticmethod
+    def get_question(results: List[HookExecutionResult]) -> Optional[str]:
+        """What the hooks want a person to confirm: their reasons, or None when no hook asks."""
+        asking = [r.output.reason for r in results if r.output and r.output.decision == "ask"]
+        return "\n".join(str(reason) for reason in asking if reason) if asking else None
+
     @staticmethod
     def get_blocking_reason(results: List[HookExecutionResult]) -> Optional[str]:
         """Get the reason for blocking from results."""

@@ -577,6 +577,8 @@ _hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth
 
 _ASKED_BACKEND = object()  # with the tool name, the key of the backend that is asked
 _ANSWER_SCOPE = object()  # with the tool name, the key of the scope its answers are kept under
+_HOOK_QUESTION = object()  # with the tool name, the key of what a before_tool hook asks
+_HOOK_ANSWER = object()  # with the tool name, the key of the arguments approved after that question
 # Arguments an approver chose for the running tool call, by tool name. Approval runs on
 # each attempt, so a retry starts from these. A dict, as attempts may run in worker threads.
 _approved_call: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("_approved_call", default=None)
@@ -596,6 +598,19 @@ def _answer_scope(agent, function_name):
     """The scope that the approval of the running tool call was recorded under."""
     scope = (_approved_call.get() or {}).get((_ANSWER_SCOPE, function_name))
     return scope or getattr(agent, "_approval_scope_id", None) or getattr(agent, "name", None)
+
+
+def _ask_for_hook(agent, function_name, question, tools=None):
+    """Have the approval of the running tool call ask, as an ``ask`` rule does, when a hook has a *question*."""
+    if question is not None:
+        _approved_call.get()[_HOOK_QUESTION, agent._canonical_tool_name(function_name, tools)] = question
+
+
+def _hook_question(function_name, arguments):
+    """What a hook asks about the running call, or None; an approved call is not asked about again on a retry."""
+    call = _approved_call.get() or {}
+    question, answered = call.get((_HOOK_QUESTION, function_name)), call.get((_HOOK_ANSWER, function_name))
+    return None if question is None or answered is not None and _is_same(answered, arguments or {}) else question
 
 
 def _attempt_arguments(function_name, arguments):
@@ -2706,6 +2721,7 @@ class ToolExecutionMixin:
                     _refusal = f"Execution of {function_name} was blocked by security policy."
                     _emit_end(_refusal)
                     return _refusal
+                _ask_for_hook(self, function_name, self._hook_runner.get_question(tool_hook_results))
                 
                 # Update arguments if modified by hooks
                 for res in tool_hook_results:
@@ -3690,6 +3706,11 @@ class ToolExecutionMixin:
                 return _refused()
             return refusal
         manager_forces_approval = rule_action is not None
+        question = _hook_question(tool_name, tool_args)
+        hook_context = {}
+        if question is not None:
+            sticky = False  # the same call may have run before without a question
+            hook_context = {"ask_rule": True, **({"reason": question} if question else {})}
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
         action_risk = None if mcp_risk else self._action_approval_risk(tool_name, tool_args)
         own_name_risk = _server_name_risk(self, tool_name)
@@ -3821,7 +3842,7 @@ class ToolExecutionMixin:
                 # the existing argument summary.
                 from ..approval.utils import build_diff_preview
                 diff_preview = build_diff_preview(tool_name, tool_args)
-                context = {"diff": diff_preview} if diff_preview else {}
+                context = {"diff": diff_preview, **hook_context} if diff_preview else hook_context
                 if manager_forces_approval and inherited is not None:
                     context["ask_rule"] = True  # the backend does not know this rule
                 if workspace := _command_workspace(self, tool_name):
@@ -3976,6 +3997,8 @@ class ToolExecutionMixin:
                         else self._manager_with_user_rules() is not None)):
                 from ..approval.backends import ConsoleBackend
                 console = {"backend": ConsoleBackend(ready_answers_only=True)}
+            if hook_context:
+                console["context"] = hook_context
             # Pass the per-instance scope id as ``scope_id`` too, so the
             # in-memory "this session" grant store is keyed per Agent instance
             # rather than by the display name (every unnamed Agent() defaults to
@@ -3994,6 +4017,7 @@ class ToolExecutionMixin:
                     risk_level=own_name_risk or mcp_risk,
                     interactive=interactive,
                     **console,
+                    **({} if sticky else {"sticky": False}),
                 )
             else:
                 return get_approval_registry().approve_sync(
@@ -4412,6 +4436,7 @@ class ToolExecutionMixin:
 
         The rules of an agent that shared the tool in a handoff count as well.
         The agents whose rules restrict the call are added to the list *asking*.
+        A hook that asks about the running call counts as an ``ask`` rule of this agent.
         """
         action = self._own_rule_restriction(function_name, arguments, consume)
         if action and asking is not None:
@@ -4428,6 +4453,11 @@ class ToolExecutionMixin:
                 action = by_source
                 if asking is not None:
                     asking.append(source)
+        if not action and _hook_question(function_name, arguments) is not None:
+            from ..permissions import PermissionAction
+            action = PermissionAction.ASK
+            if asking is not None:
+                asking.append(self)
         return action
 
     def _own_rule_restriction(self, function_name, arguments=None, consume=True):
@@ -4889,6 +4919,8 @@ class ToolExecutionMixin:
             function_name, arguments, agent_name=name, scope_id=_answer_scope(self, function_name),
         )
         attempts = _approved_call.get()
+        if attempts is not None and (_HOOK_QUESTION, function_name) in attempts:
+            attempts[_HOOK_ANSWER, function_name] = _own_copy(arguments or {})
         if not edited or attempts is None:
             return
         # A backend that is asked on each attempt edits what the model asked for. After an

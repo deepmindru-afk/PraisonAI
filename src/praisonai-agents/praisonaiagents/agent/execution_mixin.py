@@ -21,7 +21,8 @@ from dataclasses import dataclass
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .tool_execution import (
-    ToolExecutionMixin, _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope,
+    ToolExecutionMixin, _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, _ask_for_hook,
+    approver_edits_scope,
 )
 _DEFAULT_CHECK_POLICY = ToolExecutionMixin._check_tool_policy_and_guardrails
 _DEFAULT_CHECK_PER_TOOL_INPUT = ToolExecutionMixin._check_per_tool_input_guardrails
@@ -2038,6 +2039,7 @@ Write the complete compiled report:"""
                 if hook_runner.is_blocked(before_results):
                     logger.warning(f"Tool {function_name} execution blocked by BEFORE_TOOL hook")
                     return f"Execution of {function_name} was blocked by security policy.", None
+                _ask_for_hook(self, function_name, hook_runner.get_question(before_results), tools_override)
                 for res in before_results:
                     if res.output and res.output.modified_input:
                         if hasattr(self, "_update_tool_arguments"):
@@ -2347,12 +2349,12 @@ Write the complete compiled report:"""
                 await _stream_emitter.emit_async(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
                 ))
-            with work_clock_paused():
-                refusal, result = await self._gate_tool_async(function_name, arguments, tools_override)
-            if refusal is not None:
-                result = refusal
-            elif result is None:
-                with approver_edits_scope():
+            with approver_edits_scope():
+                with work_clock_paused():
+                    refusal, result = await self._gate_tool_async(function_name, arguments, tools_override)
+                if refusal is not None:
+                    result = refusal
+                elif result is None:
                     result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
             # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
             loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True

@@ -889,6 +889,7 @@ class ApprovalRegistry:
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
         sticky: bool = True,
+        context: Optional[Dict] = None,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -922,6 +923,8 @@ class ApprovalRegistry:
 
         ``sticky=False`` neither uses nor records the per-context cache of
         approved calls, so a one-time answer covers this call only.
+
+        ``context`` is the ``context`` of the request that the backend gets.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
@@ -967,6 +970,7 @@ class ApprovalRegistry:
             arguments=arguments,
             risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
             agent_name=agent_name,
+            context=dict(context or {}),
             liveness=liveness,
         )
 
@@ -1026,19 +1030,21 @@ class ApprovalRegistry:
         interactive: bool = True,
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
+        sticky: bool = True,
+        context: Optional[Dict] = None,
     ) -> ApprovalDecision:
         """Asynchronous approval — used by async tool execution path.
 
         See :meth:`approve_sync` for the ``force``, ``auto_approve_scope`` and
         ``scope_id`` semantics (per-call gate, no shared-state mutation,
-        per-instance session-grant keying), and for ``interactive``, ``backend`` and ``backend_timeout``.
+        per-instance session-grant keying), and for the other options.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        sticky = self._reuses_answers(backend, agent_name)
+        sticky = sticky and self._reuses_answers(backend, agent_name)
         if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
@@ -1072,6 +1078,7 @@ class ApprovalRegistry:
             arguments=arguments,
             risk_level=self.get_risk_level(tool_name, agent_name) or risk_level or "medium",
             agent_name=agent_name,
+            context=dict(context or {}),
             liveness=liveness,
         )
 

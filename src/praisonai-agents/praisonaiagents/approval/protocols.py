@@ -34,8 +34,9 @@ class ApprovalRequest:
                      with a pre-apply unified diff so any frontend (CLI,
                      gateway, Python callback) can show the reviewer the
                      concrete change before approving. ``context["ask_rule"]``
-                     is true when an ``ask`` rule of another agent caused the
-                     request. Only the backend can honour that: it should ask a
+                     is true when an ``ask`` rule of another agent or a hook
+                     caused the request; a hook's own words are in
+                     ``context["reason"]``. Only the backend can honour that: it should ask a
                      person, not apply a mode or an allow rule of its own.
                      ``context["workspace"]`` is the folder in which a shell
                      command starts, where that is not the current one.

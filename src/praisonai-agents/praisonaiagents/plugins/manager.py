@@ -1429,7 +1429,7 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
     resolving_plugin = _ResolvingPlugin(plugin)
 
     def _as_decision(result: Any) -> Optional[HookResult]:
-        """Coerce a plugin's return value into a denying ``HookResult``.
+        """Coerce a plugin's return value into a ``HookResult``.
 
         Returns a ``HookResult`` when the plugin signalled an explicit
         allow/deny/block decision (via ``HookResult`` or ``PluginDecision``),
@@ -1438,9 +1438,7 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
         if isinstance(result, HookResult):
             return result
         if isinstance(result, PluginDecision):
-            if result.is_denied():
-                return HookResult(decision=result.decision, reason=result.reason)
-            return HookResult.allow(result.reason)
+            return HookResult(decision=result.decision, reason=result.reason)
         return None
 
     def _overrides(method_name: str) -> bool:
