@@ -121,6 +121,24 @@ pub use config::{
     TemplateConfig,
     WebConfig,
     WebSearchProvider,
+    // Config loader (SessionConfig / AutoRagConfig renamed to avoid conflicts)
+    apply_config_defaults,
+    get_config,
+    get_config_path,
+    get_default,
+    get_defaults_config,
+    get_enabled_plugins,
+    get_plugins_config,
+    is_plugins_enabled,
+    validate_config,
+    AutoRagConfig as ConfigAutoRagConfig,
+    ConfigValidationError,
+    DefaultsConfig,
+    ManagerConfig,
+    PluginsConfig,
+    PluginsEnabled,
+    PraisonConfig,
+    SessionConfig as ParitySessionConfig,
 };
 pub use error::{AgentFailure, Error, LlmErrorKind, LlmFailure, Result};
 pub use hooks::{
@@ -268,8 +286,9 @@ pub use trace::{
 
 // Embedding system
 pub use embedding::{
-    cosine_similarity, get_dimensions, EmbeddingAgent, EmbeddingAgentBuilder, EmbeddingConfig,
-    EmbeddingProvider, EmbeddingResult, EmbeddingUsage, SimilarityResult,
+    aembed, aembedding, aembeddings, cosine_similarity, embed, embedding, embeddings,
+    get_dimensions, EmbeddingAgent, EmbeddingAgentBuilder, EmbeddingConfig, EmbeddingProvider,
+    EmbeddingResult, EmbeddingUsage, SimilarityResult,
 };
 
 // Failover system
@@ -335,11 +354,12 @@ pub use presets::{
     MULTI_AGENT_OUTPUT_PRESETS, OUTPUT_PRESETS, PLANNING_PRESETS, REFLECTION_PRESETS,
     WEB_PRESETS, WORKFLOW_STEP_EXECUTION_PRESETS,
     // Resolve functions
-    detect_memory_backend, resolve_autonomy_preset, resolve_caching_preset,
+    detect_memory_backend, make_preset_error, resolve_autonomy_preset, resolve_caching_preset,
     resolve_context_preset, resolve_execution_preset, resolve_guardrail_preset,
     resolve_knowledge_preset, resolve_memory_preset, resolve_multi_agent_execution_preset,
     resolve_multi_agent_output_preset, resolve_output_preset, resolve_planning_preset,
     resolve_reflection_preset, resolve_web_preset, resolve_workflow_step_execution_preset,
+    suggest_similar,
     // Constants
     DEFAULT_OUTPUT_MODE,
 };
@@ -365,12 +385,8 @@ pub use parity::{
     ParityToolDefinition, LLMMessage,
     parse_plugin_header, parse_plugin_header_from_file, discover_plugins, get_default_plugin_dirs,
     discover_and_load_plugins, ensure_plugin_dir, get_plugin_template,
-    // Config loader (SessionConfig renamed to avoid conflict)
-    PraisonConfig, PluginsConfig, DefaultsConfig, ManagerConfig, 
-    SessionConfig as ParitySessionConfig, ConfigValidationError, PluginsEnabled,
-    ConfigAutoRagConfig, SpecializedAutoRagConfig,
-    get_config, get_config_path, get_plugins_config, get_defaults_config, get_default,
-    is_plugins_enabled, get_enabled_plugins, apply_config_defaults, validate_config,
+    // Specialized AutoRAG config
+    SpecializedAutoRagConfig,
     // Parameter resolver
     ArrayMode, ResolvedValue, ResolveOptions, StringMode,
     resolve, resolve_memory, resolve_knowledge, resolve_output, resolve_execution,
@@ -378,8 +394,8 @@ pub use parity::{
     resolve_hooks, resolve_guardrails, resolve_web, resolve_autonomy, resolve_caching, resolve_skills,
     // Parse utilities
     detect_url_scheme, is_path_like, is_numeric_string, is_policy_string, parse_policy_string,
-    suggest_similar, clean_triple_backticks, clean_whitespace, extract_json,
-    validate_keys, make_preset_error, make_array_error,
+    clean_triple_backticks, clean_whitespace, extract_json,
+    validate_keys, make_array_error,
     // Workflow aliases (renamed to avoid conflicts with existing types)
     Workflow, Pipeline, ParityAgents, AgentManager, Agents,
     loop_step, parallel as parallel_step, repeat as repeat_step, route as route_step, when,
@@ -420,9 +436,8 @@ pub use parity::{
     SecurityPolicy,
     // Reflection types (extras)
     ReflectionOutput,
-    // Embedding functions (extras) - renamed to avoid conflicts
+    // Embedding types (extras) - renamed to avoid conflicts
     EmbeddingResult as ParityEmbeddingResult, EmbeddingUsage as ParityEmbeddingUsage,
-    embed, embedding, embeddings, aembed, aembedding, aembeddings,
     // Display callbacks (extras)
     sync_display_callbacks, async_display_callbacks, error_logs,
     // Presets (extras) - renamed to avoid conflicts

@@ -70,3 +70,22 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings -D clippy::await_holding_lock
+
+  msrv:
+    name: cargo check (MSRV 1.89)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/praisonai-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/praisonai-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: MSRV check
+        run: cargo check --locked --workspace --all-targets

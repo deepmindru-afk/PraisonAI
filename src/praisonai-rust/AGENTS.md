@@ -59,7 +59,7 @@ Simpler than competitors • Type-safe • Zero-cost abstractions • Blazing fa
 │       │       ├── display.rs    # Display callbacks, approval
 │       │       ├── jobs.rs       # Client for the Jobs server
 │       │       ├── sse.rs        # Event-stream parser
-│       │       ├── config.rs     # Configuration structs
+│       │       ├── config/       # Configuration structs and config file loader
 │       │       └── error.rs      # Error types
 │       │   ├── tests/            # Integration tests
 │       │   └── examples/         # Runs against a real model
@@ -131,7 +131,7 @@ Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 | `agents/`, `specialized_agents.rs`, `eval/` | Media and research agents, evaluators | Partly; the rest returns `Error::Unsupported` |
 | `bots/`, `gateway/`, `sandbox/`, `protocols/` | Traits and types to implement | No implementation |
 | `bus/`, `conditions/`, `planning/`, `plugins/`, `streaming/`, `telemetry/`, `thinking/`, `trace/` | Building blocks to use directly | Not used by the agent on its own |
-| `parity/`, `presets.rs`, `config.rs` | Names and settings of the Python SDK | Mostly types; a setting has an effect only where a doc comment says so |
+| `parity/`, `presets.rs`, `config/` | Names and settings of the Python SDK | Mostly types; a setting has an effect only where a doc comment says so |
 
 ### 3.2 Trait-Driven Design
 
@@ -155,7 +155,7 @@ Section 8 has complete implementations.
 ```toml
 # Cargo.toml - workspace dependencies
 [workspace.dependencies]
-tokio = { version = "1.49", features = ["full"] } # Async runtime (1.49+: runtime::Id)
+tokio = { version = "1.49", default-features = false } # Per-crate minimal features (e.g. rt, rt-multi-thread, sync, time, fs, io-util, io-std, process, macros in praisonai)
 async-trait = "0.1"                                # Async trait support
 serde = { version = "1", features = ["derive"] }  # Serialization
 serde_json = { version = "1", features = ["float_roundtrip"] }  # JSON, floats as in Python
@@ -412,7 +412,7 @@ Read by the agent:
 | `LlmConfig` | `.llm_config(..)` |
 | `ContextConfig` | `.context_config(..)` |
 
-`config.rs` has more, such as `ExecutionConfig`, `OutputConfig` and `HooksConfig`. They mirror the Python SDK for code that reads configuration, and **an agent does not read them**. Use `.max_iterations(..)`, `.tool_timeout(..)`, `.hooks(..)` and so on.
+`config/` has more, such as `ExecutionConfig`, `OutputConfig` and `HooksConfig`. They mirror the Python SDK for code that reads configuration, and **an agent does not read them**. Use `.max_iterations(..)`, `.tool_timeout(..)`, `.hooks(..)` and so on.
 
 ---
 
@@ -748,7 +748,7 @@ cargo test test_agent_builder
 
 ```text
 praisonai/src/<module>/mod.rs     # Inline tests with #[cfg(test)], next to the code
-praisonai/src/config.rs           # Inline tests
+praisonai/src/config/mod.rs       # Inline tests
 praisonai/tests/*.rs                   # Integration tests, one binary per topic
 praisonai-cli/tests/*.rs               # Run the built binary against local servers
 praisonai/examples/real_agent_test.rs  # Real LLM run (needs OPENAI_API_KEY)
@@ -980,7 +980,7 @@ use praisonai::error::{Error, LlmErrorKind, Result};
 | Provider for a model name | `praisonai/src/llm/route.rs` |
 | AgentTeam | `praisonai/src/workflows/mod.rs` |
 | AgentFlow | `praisonai/src/workflows/mod.rs` |
-| MemoryConfig | `praisonai/src/config.rs` |
+| MemoryConfig | `praisonai/src/config/mod.rs` |
 | Error types | `praisonai/src/error.rs` |
 | CLI main | `praisonai-cli/src/main.rs` |
 | CLI commands | `praisonai-cli/src/commands/` |

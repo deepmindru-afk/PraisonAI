@@ -2,6 +2,7 @@
 name = "praisonai-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 authors.workspace = true
@@ -51,7 +52,3 @@ tokio = { workspace = true, features = ["net", "io-util", "process"] }
 
 [features]
 default = []
-# These do nothing. They stay so that a build that names them still works.
-tui = ["praisonai/tui"]
-ratatui = []
-crossterm = []

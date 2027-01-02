@@ -24,6 +24,15 @@
 //! [`Memory`](crate::Memory). For the other features give `AgentBuilder` the
 //! working part, such as a [`GuardrailChain`](crate::GuardrailChain).
 
+pub mod loader;
+
+pub use loader::{
+    apply_config_defaults, get_config, get_config_path, get_default, get_defaults_config,
+    get_enabled_plugins, get_plugins_config, is_plugins_enabled, load_config, validate_config,
+    AutoRagConfig, ConfigValidationError, DefaultsConfig, ManagerConfig, PluginsConfig,
+    PluginsEnabled, PraisonConfig, SessionConfig,
+};
+
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

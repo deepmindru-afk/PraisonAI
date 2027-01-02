@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use anyhow::Result;
 use futures::StreamExt;
 use praisonai::llm::DEFAULT_MODEL;
-use praisonai::parity::config_loader::load_config;
+use praisonai::config::load_config;
 use praisonai::{Agent, AgentEvent, ImageInput, LlmConfig, RunOutput};
 
 use crate::output;

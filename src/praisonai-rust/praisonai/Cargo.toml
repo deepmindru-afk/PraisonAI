@@ -2,6 +2,7 @@
 name = "praisonai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 authors.workspace = true
@@ -10,7 +11,13 @@ homepage.workspace = true
 description = "Core library for PraisonAI - Agent, Tools, Workflows"
 keywords = ["ai", "agents", "llm", "tools"]
 categories = ["api-bindings", "asynchronous"]
-exclude = ["build.rs"] # only for the workspace, see there
+exclude = [
+    "build.rs", # only for the workspace, see there
+    "tests/",
+    "examples/parity_integration_test.rs",
+    "examples/openai_responses_check.rs",
+    "examples/real_agent_test.rs",
+]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(in_workspace)"] }
@@ -81,10 +88,6 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-# These do nothing. They stay so that a manifest that names them still builds.
-tui = []
-ratatui = []
-crossterm = []
 
 [[example]]
 name = "basic_agent"

@@ -18,10 +18,98 @@
 //! ```
 
 use crate::error::{Error, Result};
-use crate::parity::parse_utils::make_preset_error;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+/// Find the most similar string from candidates using Levenshtein distance.
+///
+/// This function is ONLY called on error paths, never on happy paths.
+pub fn suggest_similar<'a>(
+    value: &str,
+    candidates: &'a [&str],
+    max_distance: usize,
+) -> Option<&'a str> {
+    if value.is_empty() || candidates.is_empty() {
+        return None;
+    }
+
+    let value_lower = value.to_lowercase();
+    let mut best_match = None;
+    let mut best_distance = max_distance + 1;
+
+    for candidate in candidates {
+        let distance = levenshtein_distance(&value_lower, &candidate.to_lowercase());
+        if distance < best_distance {
+            best_distance = distance;
+            best_match = Some(*candidate);
+        }
+    }
+
+    if best_distance <= max_distance {
+        best_match
+    } else {
+        None
+    }
+}
+
+/// Calculate Levenshtein distance between two strings.
+///
+/// Simple implementation - only used on error paths.
+fn levenshtein_distance(s1: &str, s2: &str) -> usize {
+    let s1_chars: Vec<char> = s1.chars().collect();
+    let s2_chars: Vec<char> = s2.chars().collect();
+
+    if s1_chars.len() < s2_chars.len() {
+        return levenshtein_distance(s2, s1);
+    }
+
+    if s2_chars.is_empty() {
+        return s1_chars.len();
+    }
+
+    let mut previous_row: Vec<usize> = (0..=s2_chars.len()).collect();
+
+    for (i, c1) in s1_chars.iter().enumerate() {
+        let mut current_row = vec![i + 1];
+
+        for (j, c2) in s2_chars.iter().enumerate() {
+            let insertions = previous_row[j + 1] + 1;
+            let deletions = current_row[j] + 1;
+            let substitutions = previous_row[j] + if c1 != c2 { 1 } else { 0 };
+            current_row.push(insertions.min(deletions).min(substitutions));
+        }
+
+        previous_row = current_row;
+    }
+
+    previous_row[s2_chars.len()]
+}
+
+/// Create a helpful error message for invalid preset
+pub fn make_preset_error(
+    param_name: &str,
+    value: &str,
+    presets: &[&str],
+    url_schemes: Option<&[&str]>,
+) -> String {
+    let mut parts = vec![format!("Invalid {} value: '{}'.", param_name, value)];
+
+    if let Some(suggestion) = suggest_similar(value, presets, 2) {
+        parts.push(format!("Did you mean '{}'?", suggestion));
+    }
+
+    if !presets.is_empty() {
+        parts.push(format!("Valid presets: {}", presets.join(", ")));
+    }
+
+    if let Some(schemes) = url_schemes {
+        let scheme_examples: Vec<String> = schemes.iter().map(|s| format!("{}://...", s)).collect();
+        parts.push(format!("Or use a URL: {}", scheme_examples.join(", ")));
+    }
+
+    parts.join(" ")
+}
 
 /// The form in which preset names are compared.
 pub(crate) fn preset_key(name: &str) -> String {
@@ -1248,5 +1336,34 @@ mod tests {
             MultiAgentExecutionConfig::default(),
             &["max_iter", "max_retries"],
         );
+    }
+
+    #[test]
+    fn test_suggest_similar() {
+        let candidates = &["model", "memory", "output", "execution"];
+        assert_eq!(suggest_similar("modle", candidates, 2), Some("model"));
+        assert_eq!(suggest_similar("mem", candidates, 2), None);
+        assert_eq!(suggest_similar("memry", candidates, 2), Some("memory"));
+    }
+
+    #[test]
+    fn test_levenshtein_distance() {
+        assert_eq!(levenshtein_distance("", ""), 0);
+        assert_eq!(levenshtein_distance("abc", "abc"), 0);
+        assert_eq!(levenshtein_distance("abc", "ab"), 1);
+        assert_eq!(levenshtein_distance("abc", "abd"), 1);
+        assert_eq!(levenshtein_distance("abc", "xyz"), 3);
+    }
+
+    #[test]
+    fn test_make_preset_error() {
+        let error = make_preset_error(
+            "output",
+            "silnet",
+            &["silent", "verbose", "markdown"],
+            Some(&["http", "https"]),
+        );
+        assert!(error.contains("Invalid output value"));
+        assert!(error.contains("Did you mean 'silent'"));
     }
 }

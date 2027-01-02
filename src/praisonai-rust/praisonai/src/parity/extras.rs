@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::display_types;
-use crate::embedding::EmbeddingAgent;
 use crate::error::{Error, Result};
 use crate::guardrails::{AsyncGuardrail, GuardrailResult, LlmGuardrail};
 use crate::llm::LlmProvider;
@@ -557,47 +556,7 @@ pub struct EmbeddingUsage {
     pub total_tokens: u32,
 }
 
-fn embedder(model: Option<&str>) -> Result<EmbeddingAgent> {
-    let builder = EmbeddingAgent::new();
-    match model {
-        Some(model) => builder.model(model),
-        None => builder,
-    }
-    .build()
-}
-
-/// Embed a text with the OpenAI embeddings API and wait for the result.
-///
-/// Without a `model`, `PRAISONAI_EMBEDDING_MODEL` or else
-/// `text-embedding-3-small` is used. The key and endpoint come from `OPENAI_API_KEY` and `OPENAI_BASE_URL`; for
-/// other settings use [`EmbeddingAgent`]. Inside an async runtime this is an
-/// error: await [`aembed`] there.
-pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    crate::blocking::block_on("aembed", aembed(text, model))
-}
-
-/// Alias for [`embed`]
-#[doc(inline)]
-pub use self::embed as embedding;
-
-/// Like [`embed`], for several texts at once: one vector per text, in order.
-pub fn embeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
-    crate::blocking::block_on("aembeddings", aembeddings(texts, model))
-}
-
-/// Embed a text with the OpenAI embeddings API. Configured like [`embed`].
-pub async fn aembed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    embedder(model)?.embed(text).await
-}
-
-/// Alias for [`aembed`]
-#[doc(inline)]
-pub use self::aembed as aembedding;
-
-/// Like [`aembed`], for several texts at once: one vector per text, in order.
-pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
-    Ok(embedder(model)?.embed_batch(texts).await?.embeddings)
-}
+pub use crate::embedding::{aembed, aembedding, aembeddings, embed, embedding, embeddings};
 
 // =============================================================================
 // Display Callbacks
@@ -948,20 +907,6 @@ mod tests {
         assert!(improved.was_modified);
     }
     
-    #[test]
-    fn an_embedding_that_cannot_be_made_is_an_error() {
-        // No model name: refused before anything is sent.
-        assert!(embed("test", Some(" ")).is_err());
-        assert!(embeddings(&["test"], Some("")).is_err());
-    }
-
-    #[tokio::test]
-    async fn sync_embedding_names_the_async_one_inside_a_runtime() {
-        let error = embed("test", None).unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)));
-        assert!(error.to_string().contains("aembed"), "{error}");
-    }
-
     #[tokio::test]
     async fn llm_guardrail_checks_with_the_model() {
         let mock = Arc::new(crate::MockLlmProvider::new());
