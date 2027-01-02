@@ -695,12 +695,12 @@ impl Engine {
                  Call again with fewer or shorter calls",
             ));
         }
-        if !self.controls.is_tool_allowed(call.name()) {
+        if let Some(reason) = self.controls.tool_denial_reason(call.name()) {
             self.controls.redact_refused(arguments);
             let mut name = Value::from(call.name());
             self.controls.redact_refused(&mut name);
             return Err(Error::tool(format!(
-                "tool '{}' is not allowed by the configured skills",
+                "tool '{}' is not allowed by {reason}",
                 name.as_str().unwrap_or_default()
             )));
         }

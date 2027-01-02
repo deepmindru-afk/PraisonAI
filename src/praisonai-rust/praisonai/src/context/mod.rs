@@ -23,10 +23,12 @@
 //! ```
 
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
-use crate::llm::{Message, Role};
+use crate::llm::{LlmConfig, LlmProvider, Message, Role};
 use crate::tools::ToolDefinition;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // =============================================================================
 // OPTIMIZER STRATEGY
@@ -822,6 +824,210 @@ impl ContextManager {
         let tokens = estimate_tool_schema_tokens(tools);
         self.add_segment(ContextSegment::new("tools", tokens).priority(75));
     }
+
+    /// Compact `messages` asynchronously using `compactor` when they exceed
+    /// the configured token budget.
+    ///
+    /// If `messages` already fit within [`ContextBudgeter::available`], the
+    /// compactor is not called and the normalized messages are returned as-is.
+    /// Otherwise, leading system messages and the most recent protected turn
+    /// (from the newest user message onward, or the last message group if there
+    /// is no user message) are preserved verbatim while only the older prefix is
+    /// passed to `compactor`.
+    pub async fn compact_with(
+        &self,
+        messages: &[Message],
+        compactor: &dyn ContextCompactor,
+    ) -> Result<Vec<Message>> {
+        self.config.validate()?;
+        let cleaned = drop_incomplete_tool_turns(messages);
+        let budget = self.budgeter.available();
+        let total: usize = cleaned.iter().map(estimate_message_tokens).sum();
+        if total <= budget {
+            return Ok(cleaned);
+        }
+
+        let groups = message_groups(&cleaned);
+        let leading_system = groups
+            .iter()
+            .take_while(|group| group[0].role == Role::System)
+            .count();
+        let body = &groups[leading_system..];
+        if body.is_empty() {
+            return Err(over_budget(total, budget));
+        }
+
+        let tail_start = body
+            .iter()
+            .rposition(|group| group[0].role == Role::User)
+            .unwrap_or_else(|| body.len().saturating_sub(1));
+        if tail_start == 0 {
+            return Err(over_budget(total, budget));
+        }
+
+        let mut head = Vec::new();
+        for group in &groups[..leading_system] {
+            head.extend_from_slice(group);
+        }
+        let mut older = Vec::new();
+        for group in &body[..tail_start] {
+            older.extend_from_slice(group);
+        }
+        let mut tail = Vec::new();
+        for group in &body[tail_start..] {
+            tail.extend_from_slice(group);
+        }
+
+        let kept_tokens: usize = head
+            .iter()
+            .chain(tail.iter())
+            .map(estimate_message_tokens)
+            .sum();
+        if kept_tokens >= budget {
+            return Err(over_budget(kept_tokens, budget));
+        }
+        let target_tokens = budget - kept_tokens;
+        let compacted = compactor.compact(&older, target_tokens).await?;
+
+        let mut result = Vec::with_capacity(head.len() + compacted.len() + tail.len());
+        result.extend(head);
+        result.extend(compacted);
+        result.extend(tail);
+        Ok(result)
+    }
+}
+
+// =============================================================================
+// CONTEXT COMPACTOR PROTOCOL & LLM COMPACTOR
+// =============================================================================
+
+/// Protocol for asynchronous context compaction (for example, LLM-based
+/// summarization of older turns).
+///
+/// [`ContextManager::fit`] remains purely synchronous and zero-I/O. Use
+/// [`ContextManager::compact_with`] to invoke a [`ContextCompactor`] when a
+/// conversation exceeds its token budget.
+#[async_trait]
+pub trait ContextCompactor: Send + Sync {
+    /// Compact/summarize `messages` to fit within `target_tokens` (best-effort),
+    /// returning the replacement messages.
+    async fn compact(&self, messages: &[Message], target_tokens: usize) -> Result<Vec<Message>>;
+}
+
+#[async_trait]
+impl<T: ContextCompactor + ?Sized> ContextCompactor for Arc<T> {
+    async fn compact(&self, messages: &[Message], target_tokens: usize) -> Result<Vec<Message>> {
+        (**self).compact(messages, target_tokens).await
+    }
+}
+
+const DEFAULT_COMPACTION_SYSTEM_PROMPT: &str = "You summarize conversation history concisely. \
+    Preserve key facts, decisions, user constraints, and tool outcomes. Return only the summary.";
+
+/// [`ContextCompactor`] backed by an [`LlmProvider`].
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct LlmCompactor {
+    llm: Arc<dyn LlmProvider>,
+    system_prompt: String,
+    model_config: Option<LlmConfig>,
+}
+
+impl std::fmt::Debug for LlmCompactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmCompactor")
+            .field("model", &self.llm.model())
+            .field("model_config", &self.model_config)
+            .finish()
+    }
+}
+
+impl LlmCompactor {
+    /// Create a new [`LlmCompactor`] wrapping `llm`.
+    ///
+    /// Accepts both concrete [`LlmProvider`] implementations and shared
+    /// `Arc<dyn LlmProvider>` handles via the blanket `Arc` implementation.
+    pub fn new(llm: impl LlmProvider + 'static) -> Self {
+        Self {
+            llm: Arc::new(llm),
+            system_prompt: DEFAULT_COMPACTION_SYSTEM_PROMPT.to_string(),
+            model_config: None,
+        }
+    }
+
+    /// Override the summarization system prompt.
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = prompt.into();
+        self
+    }
+
+    /// Attach an optional [`LlmConfig`] (for example, to cap the requested
+    /// summary budget via `max_tokens`).
+    pub fn with_model_config(mut self, config: LlmConfig) -> Self {
+        self.model_config = Some(config);
+        self
+    }
+
+    /// Return the optional [`LlmConfig`] attached to this compactor.
+    pub fn model_config(&self) -> Option<&LlmConfig> {
+        self.model_config.as_ref()
+    }
+}
+
+fn format_messages_for_compaction(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .map(|message| {
+            let role = match message.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let mut line = format!("{role}: {}", message.content);
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    line.push_str(&format!(
+                        " [tool_call {}({})]",
+                        call.name(),
+                        call.arguments()
+                    ));
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[async_trait]
+impl ContextCompactor for LlmCompactor {
+    async fn compact(&self, messages: &[Message], target_tokens: usize) -> Result<Vec<Message>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let budget = self
+            .model_config
+            .as_ref()
+            .and_then(|cfg| cfg.max_tokens)
+            .map_or(target_tokens, |max| target_tokens.min(max as usize));
+        let transcript = format_messages_for_compaction(messages);
+        let request = [
+            Message::system(&self.system_prompt),
+            Message::user(format!(
+                "Summarize the following conversation in at most {budget} tokens, preserving \
+                 key facts, decisions, and tool outcomes:\n\n{transcript}"
+            )),
+        ];
+        let response = self.llm.chat(&request, None).await?;
+        let summary = response.content.trim();
+        if summary.is_empty() {
+            return Err(Error::llm("context compactor returned an empty summary"));
+        }
+        Ok(vec![Message::system(format!(
+            "Conversation summary:\n{summary}"
+        ))])
+    }
 }
 
 // =============================================================================
@@ -1596,5 +1802,102 @@ mod tests {
         assert!(logged.contains("after_messages=2"), "{logged}");
         assert!(logged.contains("budget="), "{logged}");
         assert!(logged.contains("strategy=Smart"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn context_compactor_arc_blanket_and_llm_compactor() {
+        use crate::llm::MockLlmProvider;
+
+        let llm = Arc::new(MockLlmProvider::new());
+        llm.add_response("User asked about Rust; decided to use tokio.");
+        let compactor = LlmCompactor::new(llm.clone())
+            .with_system_prompt("Be concise.")
+            .with_model_config(LlmConfig::new("gpt-4o").max_tokens(120));
+        assert_eq!(compactor.model_config().and_then(|c| c.max_tokens), Some(120));
+
+        // Empty input short-circuits without calling the LLM.
+        let empty = compactor.compact(&[], 200).await.unwrap();
+        assert!(empty.is_empty());
+        assert!(llm.requests().is_empty());
+
+        // Blanket Arc<T> impl works for both Arc<Concrete> and Arc<dyn ContextCompactor>.
+        let shared: Arc<dyn ContextCompactor> = Arc::new(compactor);
+        let history = vec![
+            Message::user("Should we use async Rust?"),
+            Message::assistant("Yes, tokio is the standard runtime."),
+        ];
+        let compacted = shared.compact(&history, 500).await.unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].role, Role::System);
+        assert_eq!(
+            compacted[0].content,
+            "Conversation summary:\nUser asked about Rust; decided to use tokio."
+        );
+        let sent = llm.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0].content, "Be concise.");
+        // Budget capped by model_config.max_tokens (120 < 500).
+        assert!(sent[0][1].content.contains("at most 120 tokens"), "{}", sent[0][1].content);
+
+        // Empty LLM response returns an error.
+        let empty_llm = MockLlmProvider::with_response("   ");
+        let err = LlmCompactor::new(empty_llm)
+            .compact(&history, 200)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Llm(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn context_manager_compact_with_skips_when_under_budget_and_preserves_recent_turn() {
+        use crate::llm::MockLlmProvider;
+
+        let llm = Arc::new(MockLlmProvider::new());
+        llm.add_response("Earlier turns discussed project setup and database choice.");
+        let compactor = LlmCompactor::new(llm.clone());
+
+        let manager = ContextManager::new(
+            ContextConfig::new()
+                .max_tokens(200)
+                .output_reserve_pct(0.2),
+        );
+
+        // Under budget: compactor is NOT called.
+        let small = vec![
+            Message::system("Be helpful."),
+            Message::user("Hi"),
+            Message::assistant("Hello!"),
+        ];
+        let kept = manager.compact_with(&small, &compactor).await.unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(llm.requests().is_empty());
+
+        // Over budget: leading system + newest user turn stay intact, older prefix compacted.
+        let long = "details ".repeat(60);
+        let large = vec![
+            Message::system("Be helpful."),
+            Message::user(format!("first turn {long}")),
+            Message::assistant(format!("first answer {long}")),
+            Message::user(format!("second turn {long}")),
+            Message::assistant(format!("second answer {long}")),
+            Message::user("latest question"),
+            Message::assistant("latest answer"),
+        ];
+        let compacted = manager.compact_with(&large, &compactor).await.unwrap();
+        assert_eq!(compacted.len(), 4);
+        assert_eq!(compacted[0].role, Role::System);
+        assert_eq!(compacted[0].content, "Be helpful.");
+        assert_eq!(compacted[1].role, Role::System);
+        assert!(compacted[1].content.starts_with("Conversation summary:\n"));
+        assert_eq!(compacted[2].role, Role::User);
+        assert_eq!(compacted[2].content, "latest question");
+        assert_eq!(compacted[3].role, Role::Assistant);
+        assert_eq!(compacted[3].content, "latest answer");
+
+        // The compactor saw only the older prefix, not the system prompt or latest turn.
+        let sent_prompt = &llm.requests()[0][1].content;
+        assert!(sent_prompt.contains("first turn"));
+        assert!(sent_prompt.contains("second answer"));
+        assert!(!sent_prompt.contains("latest question"));
     }
 }

@@ -72,6 +72,131 @@ pub enum ContextPolicy {
 }
 
 // =============================================================================
+// HANDOFF TOOL POLICY
+// =============================================================================
+
+/// Tool access policy enforced during delegated handoff execution.
+///
+/// Propagates via task-local handoff scope and composes by intersection
+/// ([`HandoffToolPolicy::intersect`]), so nested handoffs can only narrow tool
+/// permissions and can never widen a parent handoff's restrictions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffToolPolicy {
+    /// Optional allowlist of permitted tool names. `None` allows any tool not
+    /// listed in `denied_tools`; `Some(vec![])` denies all tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Explicit denylist of tool names. Always takes precedence over
+    /// `allowed_tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_tools: Vec<String>,
+}
+
+impl HandoffToolPolicy {
+    /// Create an unrestricted default policy.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a policy that allows only the listed tool names.
+    pub fn allow_only<I, S>(tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            allowed_tools: Some(dedup_strings(tools.into_iter().map(Into::into))),
+            denied_tools: Vec::new(),
+        }
+    }
+
+    /// Create a policy that explicitly denies the listed tool names.
+    pub fn deny<I, S>(tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            allowed_tools: None,
+            denied_tools: dedup_strings(tools.into_iter().map(Into::into)),
+        }
+    }
+
+    /// Restrict this policy to the listed allowed tool names.
+    pub fn with_allowed_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_tools = Some(dedup_strings(tools.into_iter().map(Into::into)));
+        self
+    }
+
+    /// Append denied tool names to this policy.
+    pub fn with_denied_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut denied = self.denied_tools;
+        denied.extend(tools.into_iter().map(Into::into));
+        self.denied_tools = dedup_strings(denied);
+        self
+    }
+
+    /// Check whether `tool_name` is permitted under this policy.
+    pub fn is_allowed(&self, tool_name: &str) -> bool {
+        if self.denied_tools.iter().any(|t| t == tool_name) {
+            return false;
+        }
+        match &self.allowed_tools {
+            Some(allowed) => allowed.iter().any(|t| t == tool_name),
+            None => true,
+        }
+    }
+
+    /// Intersect this parent policy with a `child` policy so nested handoffs
+    /// can only narrow permissions and can never widen them.
+    ///
+    /// For every tool name `t`,
+    /// `self.intersect(child).is_allowed(t) == (self.is_allowed(t) && child.is_allowed(t))`.
+    pub fn intersect(&self, child: &HandoffToolPolicy) -> HandoffToolPolicy {
+        let denied_tools = dedup_strings(
+            self.denied_tools
+                .iter()
+                .chain(child.denied_tools.iter())
+                .cloned(),
+        );
+        let allowed_tools = match (&self.allowed_tools, &child.allowed_tools) {
+            (Some(parent_allowed), Some(child_allowed)) => Some(dedup_strings(
+                parent_allowed
+                    .iter()
+                    .filter(|t| child_allowed.iter().any(|c| c == *t))
+                    .cloned(),
+            )),
+            (Some(parent_allowed), None) => Some(dedup_strings(parent_allowed.iter().cloned())),
+            (None, Some(child_allowed)) => Some(dedup_strings(child_allowed.iter().cloned())),
+            (None, None) => None,
+        };
+        HandoffToolPolicy {
+            allowed_tools,
+            denied_tools,
+        }
+    }
+}
+
+fn dedup_strings(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+// =============================================================================
 // HANDOFF CONFIG
 // =============================================================================
 
@@ -122,6 +247,11 @@ pub struct HandoffConfig {
     /// effect.
     #[serde(default)]
     pub async_mode: bool,
+
+    /// Optional tool access policy enforced on the target agent and narrowed
+    /// across any nested handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<HandoffToolPolicy>,
 }
 
 fn default_max_context_tokens() -> usize {
@@ -160,6 +290,7 @@ impl Default for HandoffConfig {
             detect_cycles: true,
             max_depth: 10,
             async_mode: false,
+            tool_policy: None,
         }
     }
 }
@@ -221,6 +352,12 @@ impl HandoffConfig {
     /// Enable async mode
     pub fn async_mode(mut self) -> Self {
         self.async_mode = true;
+        self
+    }
+
+    /// Set the [`HandoffToolPolicy`] enforced during this handoff.
+    pub fn tool_policy(mut self, policy: HandoffToolPolicy) -> Self {
+        self.tool_policy = Some(policy);
         self
     }
 
@@ -834,6 +971,8 @@ struct Scope {
     log: Option<HandoffLog>,
     /// The `max_concurrent` limits in which this run already has a slot.
     held: Vec<Arc<Semaphore>>,
+    /// Effective tool policy inherited from enclosing handoffs, narrowed at each hop.
+    tool_policy: Option<HandoffToolPolicy>,
 }
 
 tokio::task_local! {
@@ -846,6 +985,15 @@ impl Scope {
     fn current() -> Self {
         SCOPE.try_with(Clone::clone).unwrap_or_default()
     }
+}
+
+/// Return the effective [`HandoffToolPolicy`] active in the current task's
+/// handoff scope, or `None` if no handoff tool policy is active.
+pub fn current_tool_policy() -> Option<HandoffToolPolicy> {
+    SCOPE
+        .try_with(|scope| scope.tool_policy.clone())
+        .ok()
+        .flatten()
 }
 
 /// Keep the current handoff chain in a future that is about to be spawned as
@@ -999,10 +1147,17 @@ impl BoundHandoff {
         // Waiting for a slot that this very run holds would never end.
         let is_held = |slots: &&Arc<Semaphore>| outer.held.iter().any(|h| Arc::ptr_eq(h, slots));
         let slots = self.slots.as_ref().filter(|slots| !is_held(slots));
+        let tool_policy = match (&outer.tool_policy, &self.handoff.config.tool_policy) {
+            (Some(parent), Some(child)) => Some(parent.intersect(child)),
+            (Some(parent), None) => Some(parent.clone()),
+            (None, Some(child)) => Some(child.clone()),
+            (None, None) => None,
+        };
         let scope = Scope {
             chain: Arc::clone(&chain),
             log: None,
             held: outer.held.iter().chain(slots).cloned().collect(),
+            tool_policy,
         };
         let progress = Progress::default();
         let work = async {
@@ -2011,5 +2166,216 @@ pub(crate) mod tests {
         assert_eq!(handoffs.len(), 1);
         assert!(!handoffs[0].success && handoffs[0].error.is_some());
         assert_eq!(handoffs[0].target_agent.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn handoff_tool_policy_intersect_never_widens() {
+        let tools = ["search", "read", "write", "delete"];
+        let policies = [
+            HandoffToolPolicy::default(),
+            HandoffToolPolicy::allow_only(["search", "read"]),
+            HandoffToolPolicy::allow_only(["read", "write"]),
+            HandoffToolPolicy::allow_only(Vec::<String>::new()),
+            HandoffToolPolicy::deny(["delete"]),
+            HandoffToolPolicy::deny(["read", "write"]),
+            HandoffToolPolicy::allow_only(["search", "read", "delete"]).with_denied_tools(["delete"]),
+        ];
+        for parent in &policies {
+            for child in &policies {
+                let effective = parent.intersect(child);
+                for tool in tools {
+                    assert_eq!(
+                        effective.is_allowed(tool),
+                        parent.is_allowed(tool) && child.is_allowed(tool),
+                        "parent={parent:?}, child={child:?}, tool={tool}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_tool_policy_blocks_disallowed_tools_and_narrows_across_nested_handoffs() {
+        use crate::tools::FunctionTool;
+
+        let search_runs = Arc::new(AtomicUsize::new(0));
+        let delete_runs = Arc::new(AtomicUsize::new(0));
+        let make_tool = |name: &'static str, counter: Arc<AtomicUsize>| {
+            FunctionTool::new(
+                name,
+                name,
+                json!({"type": "object"}),
+                move |_| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!(format!("{name}_ok")))
+                    }
+                },
+            )
+        };
+
+        // Direct handoff: A -> B with allow_only(["search"]).
+        // B's model tries to call both `search` and `delete`.
+        let a_llm = mock(&["", "a_done"]);
+        a_llm.add_tool_calls(transfer("b", "do work"));
+        let b_llm = mock(&["", "b_done"]);
+        b_llm.add_tool_calls(vec![
+            ToolCall::new("c1", "search", "{}"),
+            ToolCall::new("c2", "delete", "{}"),
+        ]);
+
+        let a = agent("a", &a_llm);
+        let b = Arc::new(
+            Agent::new()
+                .name("b")
+                .llm_provider(b_llm.clone())
+                .tool(make_tool("search", search_runs.clone()))
+                .tool(make_tool("delete", delete_runs.clone()))
+                .build()
+                .unwrap(),
+        );
+        connect(
+            &a,
+            &b,
+            HandoffConfig::new()
+                .context_policy(ContextPolicy::None)
+                .tool_policy(HandoffToolPolicy::allow_only(["search"])),
+        )
+        .await;
+
+        assert_eq!(a.chat("start").await.unwrap(), "a_done");
+        assert_eq!(search_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_runs.load(Ordering::SeqCst), 0);
+        // Verify the model received the policy denial error for `delete`.
+        let b_reqs = b_llm.requests();
+        assert!(
+            b_reqs.last().unwrap().iter().any(|m| {
+                m.role == crate::llm::Role::Tool
+                    && m.content.contains("active handoff tool policy")
+            }),
+            "{b_reqs:?}"
+        );
+
+        // Nested handoff: root -> mid -> leaf.
+        // root restricts to allow_only(["search", "transfer_to_leaf"]).
+        // mid tries to WIDEN to allow_only(["search", "delete"]), which MUST intersect to ["search"].
+        let search_nested = Arc::new(AtomicUsize::new(0));
+        let delete_nested = Arc::new(AtomicUsize::new(0));
+
+        let root_llm = mock(&["", "root_done"]);
+        root_llm.add_tool_calls(transfer("mid", "delegate"));
+        let mid_llm = mock(&["", "mid_done"]);
+        mid_llm.add_tool_calls(transfer("leaf", "finish"));
+        let leaf_llm = mock(&["", "leaf_done"]);
+        leaf_llm.add_tool_calls(vec![
+            ToolCall::new("l1", "search", "{}"),
+            ToolCall::new("l2", "delete", "{}"),
+        ]);
+
+        let root = agent("root", &root_llm);
+        let mid = agent("mid", &mid_llm);
+        let leaf = Arc::new(
+            Agent::new()
+                .name("leaf")
+                .llm_provider(leaf_llm.clone())
+                .tool(make_tool("search", search_nested.clone()))
+                .tool(make_tool("delete", delete_nested.clone()))
+                .build()
+                .unwrap(),
+        );
+        connect(
+            &root,
+            &mid,
+            HandoffConfig::new()
+                .context_policy(ContextPolicy::None)
+                .tool_policy(HandoffToolPolicy::allow_only(["search", "transfer_to_leaf"])),
+        )
+        .await;
+        connect(
+            &mid,
+            &leaf,
+            HandoffConfig::new()
+                .context_policy(ContextPolicy::None)
+                // Attempt to widen permissions to include `delete`:
+                .tool_policy(HandoffToolPolicy::allow_only(["search", "delete"])),
+        )
+        .await;
+
+        assert_eq!(root.chat("go").await.unwrap(), "root_done");
+        assert_eq!(search_nested.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_nested.load(Ordering::SeqCst), 0);
+        // Outside handoff scope, `leaf` still has unrestricted access to its own tools.
+        assert!(current_tool_policy().is_none());
+
+        // Also verify: (1) disallowed tools are hidden from ToolDefinitions sent to the model,
+        // and (2) omitting `tool_policy` on a nested handoff still inherits the parent's policy.
+        struct RecordingToolsLlm {
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for RecordingToolsLlm {
+            async fn chat(
+                &self,
+                _: &[Message],
+                tools: Option<&[ToolDefinition]>,
+            ) -> Result<LlmResponse> {
+                let names = tools
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect();
+                self.seen_tools.lock().unwrap().push(names);
+                Ok(LlmResponse::text("recorded").with_finish_reason("stop"))
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: Option<&[ToolDefinition]>,
+            ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+                Err(Error::unsupported("unused"))
+            }
+            fn model(&self) -> &str {
+                "recording"
+            }
+        }
+
+        let obs_llm = Arc::new(RecordingToolsLlm {
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let obs_leaf = Arc::new(
+            Agent::new()
+                .name("obs_leaf")
+                .llm_provider(obs_llm.clone())
+                .tool(make_tool("search", Arc::new(AtomicUsize::new(0))))
+                .tool(make_tool("delete", Arc::new(AtomicUsize::new(0))))
+                .build()
+                .unwrap(),
+        );
+        let p_llm = mock(&["", "p_done"]);
+        p_llm.add_tool_calls(transfer("m2", "step1"));
+        let m2_llm = mock(&["", "m2_done"]);
+        m2_llm.add_tool_calls(transfer("obs_leaf", "step2"));
+        let p = agent("p", &p_llm);
+        let m2 = agent("m2", &m2_llm);
+        connect(
+            &p,
+            &m2,
+            HandoffConfig::new()
+                .context_policy(ContextPolicy::None)
+                .tool_policy(HandoffToolPolicy::deny(["delete"])),
+        )
+        .await;
+        // Nested handoff sets NO tool_policy — parent's deny(["delete"]) must still apply.
+        connect(
+            &m2,
+            &obs_leaf,
+            HandoffConfig::new().context_policy(ContextPolicy::None),
+        )
+        .await;
+
+        assert_eq!(p.chat("check").await.unwrap(), "p_done");
+        let seen = obs_llm.seen_tools.lock().unwrap();
+        assert_eq!(seen.as_slice(), &[vec!["search".to_string()]]);
     }
 }

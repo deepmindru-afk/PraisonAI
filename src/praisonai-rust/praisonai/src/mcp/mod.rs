@@ -40,7 +40,7 @@ mod types;
 mod tests;
 
 pub use client::{ConnectionStatus, MCPBuilder, MCP};
-pub use config::{MCPConfig, SecurityConfig, TransportConfig, TransportType};
+pub use config::{HeaderProvider, MCPConfig, SecurityConfig, TransportConfig, TransportType};
 pub use server::MCPServer;
 pub use tool::MCPRemoteTool;
 pub use types::{

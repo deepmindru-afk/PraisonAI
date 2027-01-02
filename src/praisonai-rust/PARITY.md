@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 435 | **Rust Features:** 736 | **Parity:** 66.0%
+> **Python Features:** 435 | **Rust Features:** 741 | **Parity:** 66.2%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,10 +15,10 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 435 |
-| Rust Features | 736 |
-| **Actual Gap Count** | **148** |
+| Rust Features | 741 |
+| **Actual Gap Count** | **147** |
 | Language Limitations (N/A) | 4 |
-| **Parity** | **66.0%** |
+| **Parity** | **66.2%** |
 
 ## Implemented Features
 
@@ -123,6 +123,7 @@
 - ✅ `ContextAgentConfig`
 - ✅ `ContextBudgeter`
 - ✅ `ContextChunk`
+- ✅ `ContextCompactor`
 - ✅ `ContextConfig`
 - ✅ `ContextEntry`
 - ✅ `ContextEvent`
@@ -230,6 +231,8 @@
 - ✅ `HandoffResult`
 - ✅ `HandoffTimeoutError`
 - ✅ `HandoffTool`
+- ✅ `HandoffToolPolicy`
+- ✅ `HeaderProvider`
 - ✅ `Hook`
 - ✅ `HookDecision`
 - ✅ `HookDefinition`
@@ -284,6 +287,7 @@
 - ✅ `LLMPluginProtocol`
 - ✅ `LengthGuardrail`
 - ✅ `LineRange`
+- ✅ `LlmCompactor`
 - ✅ `LlmConfig`
 - ✅ `LlmErrorKind`
 - ✅ `LlmEvent`
@@ -596,6 +600,7 @@
 - ✅ `create_context_agent`
 - ✅ `create_context_agent_with_config`
 - ✅ `credit_card_rule`
+- ✅ `current_tool_policy`
 - ✅ `deduplicate_chunks`
 - ✅ `delegation_chain`
 - ✅ `detect_memory_backend`
@@ -815,7 +820,6 @@ These Python features cannot be directly implemented in Rust due to reserved key
 - ❌ `GoalEngineer`
 - ❌ `GoalVerificationResult`
 - ❌ `GuardrailRetry`
-- ❌ `HandoffToolPolicy`
 - ❌ `HarnessProfile`
 - ❌ `Heartbeat`
 - ❌ `HeartbeatConfig`

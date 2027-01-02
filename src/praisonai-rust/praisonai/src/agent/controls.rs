@@ -60,22 +60,43 @@ impl Controls {
         self.allowed_tools = tools;
     }
 
-    pub(super) fn is_tool_allowed(&self, name: &str) -> bool {
-        self.allowed_tools
+    pub(super) fn tool_denial_reason(&self, name: &str) -> Option<&'static str> {
+        if self
+            .allowed_tools
             .as_ref()
-            .is_none_or(|set| set.contains(name))
+            .is_some_and(|set| !set.contains(name))
+        {
+            return Some("the configured skills");
+        }
+        if crate::handoff::current_tool_policy()
+            .is_some_and(|policy| !policy.is_allowed(name))
+        {
+            return Some("the active handoff tool policy");
+        }
+        None
+    }
+
+    pub(super) fn is_tool_allowed(&self, name: &str) -> bool {
+        self.tool_denial_reason(name).is_none()
     }
 
     pub(super) fn filter_definitions(&self, defs: Arc<[ToolDefinition]>) -> Arc<[ToolDefinition]> {
-        match &self.allowed_tools {
-            None => defs,
-            Some(set) => defs
-                .iter()
-                .filter(|d| set.contains(&d.name))
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
+        let handoff_policy = crate::handoff::current_tool_policy();
+        if self.allowed_tools.is_none() && handoff_policy.is_none() {
+            return defs;
         }
+        defs.iter()
+            .filter(|d| {
+                self.allowed_tools
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&d.name))
+                    && handoff_policy
+                        .as_ref()
+                        .is_none_or(|policy| policy.is_allowed(&d.name))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
     }
     pub(super) fn add_hooks(&mut self, registry: Arc<HookRegistry>) {
         for event in NOT_FIRED {

@@ -167,13 +167,13 @@ pub use workflows::{
 // Handoff system
 pub use handoff::{
     BoundHandoff, ContextPolicy, Handoff, HandoffChain, HandoffConfig, HandoffError,
-    HandoffFilters, HandoffInputData, HandoffResult, HandoffTool,
+    HandoffFilters, HandoffInputData, HandoffResult, HandoffTool, HandoffToolPolicy,
 };
 
 // Context management
 pub use context::{
-    BudgetAllocation, ContextBudgeter, ContextConfig, ContextLedger, ContextManager,
-    ContextSegment, MultiAgentContextManager, OptimizerStrategy,
+    BudgetAllocation, ContextBudgeter, ContextCompactor, ContextConfig, ContextLedger,
+    ContextManager, ContextSegment, LlmCompactor, MultiAgentContextManager, OptimizerStrategy,
 };
 
 // Plugin system
@@ -203,8 +203,8 @@ pub use rag::{
 
 // MCP integration
 pub use mcp::{
-    ConnectionStatus, MCPBuilder, MCPCall, MCPCallResult, MCPConfig, MCPContent, MCPPrompt,
-    MCPRemoteTool, MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig,
+    ConnectionStatus, HeaderProvider, MCPBuilder, MCPCall, MCPCallResult, MCPConfig, MCPContent,
+    MCPPrompt, MCPRemoteTool, MCPResource, MCPServer, MCPTool, SecurityConfig, TransportConfig,
     TransportType, MCP,
 };
 

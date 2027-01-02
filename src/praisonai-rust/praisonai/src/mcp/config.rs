@@ -2,11 +2,36 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+
+// =============================================================================
+// DYNAMIC HEADER PROVIDER
+// =============================================================================
+
+/// Protocol for dynamically producing HTTP headers (for example, rotating OAuth
+/// or Bearer tokens) on each outbound MCP HTTP request.
+///
+/// The public trait signature intentionally uses only standard Rust types and
+/// exposes no HTTP-client crate types.
+#[async_trait]
+pub trait HeaderProvider: Send + Sync {
+    /// Produce dynamic HTTP headers (e.g. rotating OAuth/Bearer tokens) for an
+    /// MCP request.
+    async fn headers(&self) -> Result<Vec<(String, String)>>;
+}
+
+#[async_trait]
+impl<T: HeaderProvider + ?Sized> HeaderProvider for Arc<T> {
+    async fn headers(&self) -> Result<Vec<(String, String)>> {
+        (**self).headers().await
+    }
+}
 
 // =============================================================================
 // MCP TRANSPORT
@@ -44,6 +69,10 @@ pub struct TransportConfig {
     pub url: Option<String>,
     /// Headers for HTTP transport
     pub headers: HashMap<String, String>,
+    /// Dynamic HTTP header provider (e.g. rotating OAuth/Bearer tokens). Only
+    /// for HTTP transport.
+    #[serde(skip)]
+    pub header_provider: Option<Arc<dyn HeaderProvider>>,
     /// Environment variables for the server process
     pub env: HashMap<String, String>,
     /// Time limit for connecting and for each request, in seconds
@@ -63,6 +92,7 @@ impl fmt::Debug for TransportConfig {
             .field("args", &format_args!("[{} redacted]", self.args.len()))
             .field("url", &self.url.as_deref().map(redact_url))
             .field("headers", &names(&self.headers))
+            .field("has_header_provider", &self.header_provider.is_some())
             .field("env", &names(&self.env))
             .field("timeout", &self.timeout)
             .finish()
@@ -85,6 +115,7 @@ impl Default for TransportConfig {
             args: Vec::new(),
             url: None,
             headers: HashMap::new(),
+            header_provider: None,
             env: HashMap::new(),
             timeout: 30,
         }
@@ -132,6 +163,15 @@ impl TransportConfig {
         self
     }
 
+    /// Set a dynamic [`HeaderProvider`] (for example, rotating OAuth/Bearer
+    /// tokens). Only for HTTP.
+    ///
+    /// Accepts both concrete providers and `Arc<dyn HeaderProvider>`.
+    pub fn with_header_provider(mut self, provider: impl HeaderProvider + 'static) -> Self {
+        self.header_provider = Some(Arc::new(provider));
+        self
+    }
+
     /// Set timeout
     pub fn timeout(mut self, timeout: u32) -> Self {
         self.timeout = timeout;
@@ -147,6 +187,9 @@ impl TransportConfig {
         if !names.is_empty() {
             let names: Vec<_> = names.keys().collect();
             tracing::warn!(?names, "this MCP transport has no use for {setting}");
+        }
+        if self.transport_type == TransportType::Stdio && self.header_provider.is_some() {
+            tracing::warn!("this MCP transport has no use for header_provider");
         }
     }
 
@@ -344,6 +387,14 @@ impl MCPConfig {
     /// Set security
     pub fn security(mut self, security: SecurityConfig) -> Self {
         self.security = security;
+        self
+    }
+
+    /// Set a dynamic [`HeaderProvider`] on the transport (for HTTP transports).
+    ///
+    /// Accepts both concrete providers and `Arc<dyn HeaderProvider>`.
+    pub fn with_header_provider(mut self, provider: impl HeaderProvider + 'static) -> Self {
+        self.transport = self.transport.with_header_provider(provider);
         self
     }
 

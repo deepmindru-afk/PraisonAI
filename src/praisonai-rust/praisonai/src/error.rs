@@ -395,6 +395,11 @@ impl Error {
         Self::Io(std::io::Error::other(msg.into()))
     }
 
+    /// Create an MCP error, as [`Error::Tool`].
+    pub fn mcp(msg: impl Into<String>) -> Self {
+        Self::Tool(format!("MCP error: {}", msg.into()))
+    }
+
     /// A handoff that failed for another reason than those of
     /// [`HandoffError`](crate::handoff::HandoffError), as [`Error::Workflow`].
     pub fn handoff(msg: impl Into<String>) -> Self {

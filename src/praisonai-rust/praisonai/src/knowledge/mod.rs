@@ -521,8 +521,10 @@ pub struct RerankResult {
     pub query: String,
 }
 
-/// Protocol for reranker implementations. Call them on your search results;
-/// `Knowledge` does not take one.
+/// Protocol for reranker implementations.
+///
+/// Plug a reranker into [`KnowledgeBuilder::reranker`] or
+/// [`crate::rag::RAGBuilder::reranker`], or call it directly on search results.
 #[async_trait]
 pub trait RerankerProtocol: Send + Sync {
     /// Rerank search results
@@ -1123,7 +1125,7 @@ const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// [`search`](Self::search) finds whole documents by keyword.
 /// [`retrieve`](RetrieverProtocol::retrieve) finds chunks: by meaning when an
 /// embedding provider was given, else by keyword.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Knowledge {
     /// Configuration
     pub config: KnowledgeConfig,
@@ -1133,6 +1135,20 @@ pub struct Knowledge {
     chunking: Chunking,
     /// Vectors of the documents, when there is an embedding provider
     vectors: Option<VectorIndex>,
+    /// Optional custom reranker invoked during [`RetrieverProtocol::retrieve`]
+    reranker: Option<Arc<dyn RerankerProtocol>>,
+}
+
+impl std::fmt::Debug for Knowledge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Knowledge")
+            .field("config", &self.config)
+            .field("documents", &self.documents)
+            .field("chunking", &self.chunking)
+            .field("vectors", &self.vectors)
+            .field("has_reranker", &self.reranker.is_some())
+            .finish()
+    }
 }
 
 impl Knowledge {
@@ -1301,7 +1317,8 @@ impl RetrieverProtocol for Knowledge {
         let scope = self.scope();
         let in_scope = |item: &SearchResultItem| is_in_scope(&scope, &item.metadata);
 
-        let fetch_limit = if self.config.enable_reranking {
+        let has_reranker = self.reranker.is_some() || self.config.enable_reranking;
+        let fetch_limit = if has_reranker {
             limit.saturating_mul(3).max(limit)
         } else {
             limit
@@ -1325,7 +1342,15 @@ impl RetrieverProtocol for Knowledge {
             }
             _ => self.keyword_chunks(query, fetch_limit),
         };
-        let items = if self.config.enable_reranking {
+        let items = if let Some(reranker) = &self.reranker {
+            if items.is_empty() || limit == 0 {
+                Vec::new()
+            } else {
+                let mut reranked = reranker.rerank(query, items, limit).await?.items;
+                reranked.truncate(limit);
+                reranked
+            }
+        } else if self.config.enable_reranking {
             rerank_items(query, items, limit)
         } else {
             items
@@ -1432,6 +1457,7 @@ pub struct KnowledgeBuilder {
     config: KnowledgeConfig,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
     store: Option<Box<dyn VectorStoreProtocol>>,
+    reranker: Option<Arc<dyn RerankerProtocol>>,
 }
 
 impl std::fmt::Debug for KnowledgeBuilder {
@@ -1440,6 +1466,7 @@ impl std::fmt::Debug for KnowledgeBuilder {
             .field("config", &self.config)
             .field("has_embedding_provider", &self.embedder.is_some())
             .field("has_vector_store", &self.store.is_some())
+            .field("has_reranker", &self.reranker.is_some())
             .finish()
     }
 }
@@ -1475,6 +1502,15 @@ impl KnowledgeBuilder {
         self
     }
 
+    /// Attach a [`RerankerProtocol`] to re-order retrieved chunks in
+    /// [`RetrieverProtocol::retrieve`].
+    ///
+    /// Accepts both concrete reranker types and `Arc<dyn RerankerProtocol>`.
+    pub fn reranker(mut self, reranker: impl RerankerProtocol + 'static) -> Self {
+        self.reranker = Some(Arc::new(reranker));
+        self
+    }
+
     /// Build the Knowledge instance. Fails on a configuration that cannot work.
     pub fn build(self) -> Result<Knowledge> {
         self.config.chunking.validate()?;
@@ -1493,6 +1529,7 @@ impl KnowledgeBuilder {
             config: self.config,
             documents: Keyed::default(),
             vectors,
+            reranker: self.reranker,
         })
     }
 }
@@ -2100,5 +2137,63 @@ mod tests {
         assert!(oversized.len() > 1, "{oversized:?}");
         assert!(oversized.iter().all(|c| c.chars().count() <= 10), "{oversized:?}");
         assert!(chunks(ChunkingStrategy::Semantic, 100, 0, "   ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn knowledge_builder_reranker_reorders_and_preserves_metadata() {
+        struct BoostTagReranker {
+            preferred_tag: String,
+        }
+
+        #[async_trait]
+        impl RerankerProtocol for BoostTagReranker {
+            async fn rerank(
+                &self,
+                query: &str,
+                mut items: Vec<SearchResultItem>,
+                limit: usize,
+            ) -> Result<RerankResult> {
+                for item in &mut items {
+                    if item.metadata.get("tag").map(String::as_str)
+                        == Some(self.preferred_tag.as_str())
+                    {
+                        item.score = 0.99;
+                    } else {
+                        item.score = 0.10;
+                    }
+                }
+                items.sort_by(|a, b| best_first(a.score, b.score));
+                items.truncate(limit);
+                Ok(RerankResult {
+                    items,
+                    query: query.to_string(),
+                })
+            }
+        }
+
+        let reranker: Arc<dyn RerankerProtocol> = Arc::new(BoostTagReranker {
+            preferred_tag: "gold".to_string(),
+        });
+        let mut knowledge = Knowledge::new().reranker(reranker).build().unwrap();
+        knowledge
+            .add_document(
+                Document::new("rust ownership borrow checker exact match")
+                    .source("a.md")
+                    .metadata("tag", "silver"),
+            )
+            .unwrap();
+        knowledge
+            .add_document(
+                Document::new("rust notes")
+                    .source("b.md")
+                    .metadata("tag", "gold"),
+            )
+            .unwrap();
+
+        let retrieved = knowledge.retrieve("rust ownership borrow checker", 1).await.unwrap();
+        assert_eq!(retrieved.items.len(), 1);
+        assert_eq!(retrieved.items[0].source.as_deref(), Some("b.md"));
+        assert_eq!(retrieved.items[0].metadata.get("tag").map(String::as_str), Some("gold"));
+        assert!((retrieved.items[0].score - 0.99).abs() < f32::EPSILON);
     }
 }

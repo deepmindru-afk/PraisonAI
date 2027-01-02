@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::{redirect, Client, Response, StatusCode, Url};
 use serde_json::Value;
 
-use super::config::MCPConfig;
+use super::config::{HeaderProvider, MCPConfig};
 use super::headers::{self, ParamHeaders};
 use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES, META_VERSION};
 use super::session::{CallError, CallResult, Connection};
@@ -107,6 +107,7 @@ pub(super) struct HttpConnection {
     client: Client,
     url: Url,
     headers: HeaderMap,
+    header_provider: Option<Arc<dyn HeaderProvider>>,
     state: Arc<RwLock<State>>,
 }
 
@@ -136,8 +137,13 @@ impl HttpConnection {
                 value,
             );
         }
-        // Any configured header may be a credential, whatever its name.
-        if !headers.is_empty() || !url.username().is_empty() || url.password().is_some() {
+        let header_provider = config.transport.header_provider.clone();
+        // Any configured header or provider may carry a credential, whatever its name.
+        if !headers.is_empty()
+            || header_provider.is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             warn_if_unencrypted(&url);
         }
         let connect_timeout = config
@@ -149,6 +155,7 @@ impl HttpConnection {
             client,
             url,
             headers,
+            header_provider,
             state: Arc::default(),
         })
     }
@@ -157,9 +164,28 @@ impl HttpConnection {
         change(&mut self.state.write().unwrap_or_else(PoisonError::into_inner));
     }
 
-    /// The configured headers, then ours, which win.
-    fn headers(&self) -> HeaderMap {
+    async fn dynamic_headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>> {
+        let Some(provider) = &self.header_provider else {
+            return Ok(Vec::new());
+        };
+        let raw = provider.headers().await?;
+        let mut parsed = Vec::with_capacity(raw.len());
+        for (name, value) in raw {
+            let invalid = || Error::mcp(format!("invalid HTTP header {name:?}"));
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+            let mut header_value = HeaderValue::from_str(&value).map_err(|_| invalid())?;
+            header_value.set_sensitive(true);
+            parsed.push((header_name, header_value));
+        }
+        Ok(parsed)
+    }
+
+    /// The configured headers, then dynamic headers, then ours, which win.
+    fn merge_stateful_headers(&self, dynamic: Vec<(HeaderName, HeaderValue)>) -> HeaderMap {
         let mut headers = self.headers.clone();
+        for (name, value) in dynamic {
+            headers.insert(name, value);
+        }
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         for (name, value) in [
             (SESSION_ID, &state.session_id),
@@ -173,21 +199,34 @@ impl HttpConnection {
         headers
     }
 
-    /// The configured headers, then those of a stateless request. `None` when the
-    /// message is not one.
-    fn stateless_headers(&self, message: &Value) -> Option<HeaderMap> {
+    async fn resolved_headers(&self) -> Result<HeaderMap> {
+        let dynamic = self.dynamic_headers().await?;
+        Ok(self.merge_stateful_headers(dynamic))
+    }
+
+    /// The configured headers, then dynamic headers, then those of a stateless
+    /// request. `None` when the message is not stateless.
+    fn merge_stateless_headers(
+        &self,
+        message: &Value,
+        dynamic: &[(HeaderName, HeaderValue)],
+    ) -> Option<HeaderMap> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let ours = headers::for_message(message, &state.param_headers)?;
         let mut headers = self.headers.clone();
+        for (name, value) in dynamic {
+            headers.insert(name.clone(), value.clone());
+        }
         headers.remove(SESSION_ID);
         headers.extend(ours);
         Some(headers)
     }
 
     async fn post(&self, message: &Value) -> CallResult<Response> {
+        let dynamic = self.dynamic_headers().await?;
         let mut headers = self
-            .stateless_headers(message)
-            .unwrap_or_else(|| self.headers());
+            .merge_stateless_headers(message, &dynamic)
+            .unwrap_or_else(|| self.merge_stateful_headers(dynamic));
         headers.insert(
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
@@ -379,7 +418,7 @@ impl HttpConnection {
                 base_delay
             };
             tokio::time::sleep(delay).await;
-            let mut headers = self.headers();
+            let mut headers = self.resolved_headers().await?;
             headers.insert(ACCEPT, HeaderValue::from_static(EVENT_STREAM));
             headers.insert(LAST_EVENT_ID, resume);
             let had_session = headers.contains_key(SESSION_ID);
@@ -506,7 +545,10 @@ impl Connection for HttpConnection {
     }
 
     async fn close(&self) {
-        let headers = self.headers();
+        let headers = self
+            .resolved_headers()
+            .await
+            .unwrap_or_else(|_| self.merge_stateful_headers(Vec::new()));
         let was_open = self.closed().is_none();
         self.update(|state| {
             state

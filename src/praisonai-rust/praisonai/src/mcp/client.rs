@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::config::{MCPConfig, SecurityConfig, TransportConfig};
+use super::config::{HeaderProvider, MCPConfig, SecurityConfig, TransportConfig};
 use super::session::{CallResult, Session};
 use super::tool::MCPRemoteTool;
 use super::types::{MCPCall, MCPCallResult, MCPContent, MCPPrompt, MCPResource, MCPTool};
@@ -382,6 +382,12 @@ impl MCPBuilder {
     /// is treated as in [`http`](Self::http).
     pub fn transport(mut self, transport: TransportConfig) -> Self {
         self.config.transport = transport;
+        self
+    }
+
+    /// Set a dynamic [`HeaderProvider`] on the HTTP transport.
+    pub fn with_header_provider(mut self, provider: impl HeaderProvider + 'static) -> Self {
+        self.config.transport = self.config.transport.with_header_provider(provider);
         self
     }
 

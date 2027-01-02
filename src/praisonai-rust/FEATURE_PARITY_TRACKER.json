@@ -6,9 +6,9 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 435,
-    "rustFeatures": 736,
-    "gapCount": 152,
-    "parityPercentage": 65.1
+    "rustFeatures": 741,
+    "gapCount": 151,
+    "parityPercentage": 65.3
   },
   "pythonCoreSDK": {
     "exports": [
@@ -553,6 +553,7 @@
       "ContextAgentConfig",
       "ContextBudgeter",
       "ContextChunk",
+      "ContextCompactor",
       "ContextConfig",
       "ContextEntry",
       "ContextEvent",
@@ -660,6 +661,8 @@
       "HandoffResult",
       "HandoffTimeoutError",
       "HandoffTool",
+      "HandoffToolPolicy",
+      "HeaderProvider",
       "Hook",
       "HookDecision",
       "HookDefinition",
@@ -714,6 +717,7 @@
       "LLMPluginProtocol",
       "LengthGuardrail",
       "LineRange",
+      "LlmCompactor",
       "LlmConfig",
       "LlmErrorKind",
       "LlmEvent",
@@ -1026,6 +1030,7 @@
       "create_context_agent",
       "create_context_agent_with_config",
       "credit_card_rule",
+      "current_tool_policy",
       "deduplicate_chunks",
       "delegation_chain",
       "detect_memory_backend",
@@ -1386,6 +1391,7 @@
         "ContextAgentConfig",
         "ContextBudgeter",
         "ContextChunk",
+        "ContextCompactor",
         "ContextConfig",
         "ContextEntry",
         "ContextEvent",
@@ -1473,6 +1479,8 @@
         "HandoffResult",
         "HandoffTimeoutError",
         "HandoffTool",
+        "HandoffToolPolicy",
+        "HeaderProvider",
         "Hook",
         "HookDecision",
         "HookEvent",
@@ -1507,6 +1515,7 @@
         "LLMPluginProtocol",
         "LengthGuardrail",
         "LineRange",
+        "LlmCompactor",
         "LlmConfig",
         "LlmGuardrail",
         "LlmMessage",
@@ -1893,7 +1902,9 @@
       "failover": [],
       "gateway": [],
       "guardrails": [],
-      "handoff": [],
+      "handoff": [
+        "current_tool_policy"
+      ],
       "hooks": [
         "HookDefinition"
       ],
@@ -2219,10 +2230,10 @@
       {
         "feature": "HandoffToolPolicy",
         "python": true,
-        "rust": false,
+        "rust": true,
         "priority": "P0",
         "effort": "high",
-        "status": "TODO",
+        "status": "DONE",
         "category": "agent"
       },
       {

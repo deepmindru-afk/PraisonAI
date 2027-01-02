@@ -1929,3 +1929,105 @@ async fn server_bounds_concurrent_tool_executions() {
         "peak concurrency was {max_seen}"
     );
 }
+
+#[tokio::test]
+async fn http_header_provider_rotates_tokens_across_post_and_sse_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RotatingAuth {
+        counter: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl HeaderProvider for RotatingAuth {
+        async fn headers(&self) -> Result<Vec<(String, String)>> {
+            let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(vec![
+                ("Authorization".to_string(), format!("Bearer tok-{n}")),
+                ("X-Request-Seq".to_string(), n.to_string()),
+            ])
+        }
+    }
+
+    let id = Arc::new(Mutex::new(Value::Null));
+    let (url, seen) = http_mock(move |r| match (r.verb.as_str(), r.body["method"].as_str()) {
+        ("POST", Some("tools/call")) if r.body["params"]["name"] == "stream" => {
+            *id.lock().unwrap() = r.body["id"].clone();
+            http_events("id: e1\nretry: 50\ndata:\n\n")
+        }
+        ("GET", _) => http_events(&format!(
+            "data: {}\n\n",
+            text_answer(&id.lock().unwrap(), "resumed")
+        )),
+        ("POST", _) => http_json(text_answer(&r.body["id"], "ok")),
+        _ => http("202 Accepted", "", ""),
+    })
+    .await;
+
+    let provider: Arc<dyn HeaderProvider> = Arc::new(RotatingAuth {
+        counter: AtomicUsize::new(0),
+    });
+    let transport = TransportConfig::http(&url)
+        .with_header_provider(provider)
+        .timeout(5);
+    // Debug must never reveal dynamic header values.
+    let dbg = format!("{transport:?}");
+    assert!(dbg.contains("has_header_provider: true"), "{dbg}");
+    assert!(!dbg.contains("tok-"), "{dbg}");
+
+    let mut mcp = MCP::new().name("auth").transport(transport).build().unwrap();
+    mcp.connect().await.unwrap();
+    assert_eq!(call(&mcp, "t", json!({})).await.unwrap(), "ok");
+    assert_eq!(call(&mcp, "stream", json!({})).await.unwrap(), "resumed");
+    mcp.disconnect().await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let tokens: Vec<&str> = seen
+        .iter()
+        .map(|r| r.headers["authorization"].as_str())
+        .collect();
+    // Every consecutive request (initialize, notifications/initialized, call t,
+    // call stream POST, SSE GET resume, DELETE close) receives a fresh rotated token.
+    assert!(tokens.len() >= 5, "unexpected requests: {tokens:?}");
+    let unique: std::collections::HashSet<&str> = tokens.iter().copied().collect();
+    assert_eq!(unique.len(), tokens.len(), "tokens did not rotate: {tokens:?}");
+    assert!(
+        seen.iter().any(|r| r.verb == "GET" && r.headers["authorization"].starts_with("Bearer tok-")),
+        "SSE GET resume must also receive dynamic headers"
+    );
+}
+
+#[tokio::test]
+async fn http_header_provider_rejects_invalid_headers_cleanly() {
+    struct BadHeaderProvider {
+        name: String,
+        value: String,
+    }
+
+    #[async_trait::async_trait]
+    impl HeaderProvider for BadHeaderProvider {
+        async fn headers(&self) -> Result<Vec<(String, String)>> {
+            Ok(vec![(self.name.clone(), self.value.clone())])
+        }
+    }
+
+    let (url, _) = http_mock(|r| http_json(text_answer(&r.body["id"], "ok"))).await;
+
+    for (name, value) in [
+        ("Bad Header Name", "ok"),
+        ("Authorization", "Bearer bad\r\nvalue"),
+    ] {
+        let config = MCPConfig::new("bad-hdr")
+            .transport(TransportConfig::http(&url).timeout(5))
+            .security(SecurityConfig::permissive())
+            .with_header_provider(BadHeaderProvider {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+        let mut mcp = MCP::new().config(config).build().unwrap();
+        let err = mcp.connect().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid HTTP header"), "{msg}");
+        assert!(!msg.contains("bad\r\nvalue"), "must not leak header value: {msg}");
+    }
+}

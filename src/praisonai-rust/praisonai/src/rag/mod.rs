@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::agents::text;
@@ -38,7 +39,7 @@ use crate::context::{estimate_tokens_heuristic, get_model_limit};
 use crate::embedding::best_first;
 use crate::error::{Error, Result};
 use crate::knowledge::{
-    RetrievalStrategy as KnowledgeStrategy, RetrieverProtocol, SearchResultItem,
+    RerankerProtocol, RetrievalStrategy as KnowledgeStrategy, RetrieverProtocol, SearchResultItem,
 };
 use crate::llm::{LlmProvider, Message};
 
@@ -478,7 +479,7 @@ impl RetrievalResult {
 // =============================================================================
 
 /// Main RAG pipeline.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RAG {
     /// Configuration
     pub config: RAGConfig,
@@ -487,6 +488,19 @@ pub struct RAG {
     pub model: String,
     /// Knowledge sources. These are not read: see `aquery`
     pub sources: Vec<String>,
+    /// Optional custom reranker invoked in [`RAG::aquery`]
+    reranker: Option<Arc<dyn RerankerProtocol>>,
+}
+
+impl std::fmt::Debug for RAG {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RAG")
+            .field("config", &self.config)
+            .field("model", &self.model)
+            .field("sources", &self.sources)
+            .field("has_reranker", &self.reranker.is_some())
+            .finish()
+    }
 }
 
 impl Default for RAG {
@@ -495,6 +509,7 @@ impl Default for RAG {
             config: RAGConfig::default(),
             model: "gpt-6-luna".to_string(),
             sources: Vec::new(),
+            reranker: None,
         }
     }
 }
@@ -540,7 +555,8 @@ impl RAG {
             return Err(Error::config("the RAG question is empty"));
         }
 
-        let fetch_k = if self.config.rerank {
+        let has_reranker = self.reranker.is_some() || self.config.rerank;
+        let fetch_k = if has_reranker {
             self.config.top_k.saturating_mul(3).max(self.config.top_k)
         } else {
             self.config.top_k
@@ -554,7 +570,18 @@ impl RAG {
         items.sort_by(|a, b| best_first(a.score, b.score));
         let mut seen = HashSet::new();
         items.retain(|item| seen.insert(item.text.clone()));
-        let items = if self.config.rerank {
+        let items = if let Some(reranker) = &self.reranker {
+            if items.is_empty() {
+                items
+            } else {
+                let mut reranked = reranker
+                    .rerank(question, items, self.config.top_k)
+                    .await?
+                    .items;
+                reranked.truncate(self.config.top_k);
+                reranked
+            }
+        } else if self.config.rerank {
             crate::knowledge::rerank_items(question, items, self.config.top_k)
         } else {
             items
@@ -736,11 +763,23 @@ fn cited_chunks(answer: &str, chunks: &[ContextChunk]) -> Vec<Citation> {
 }
 
 /// Builder for RAG
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct RAGBuilder {
     config: RAGConfig,
     model: Option<String>,
     sources: Vec<String>,
+    reranker: Option<Arc<dyn RerankerProtocol>>,
+}
+
+impl std::fmt::Debug for RAGBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RAGBuilder")
+            .field("config", &self.config)
+            .field("model", &self.model)
+            .field("sources", &self.sources)
+            .field("has_reranker", &self.reranker.is_some())
+            .finish()
+    }
 }
 
 impl RAGBuilder {
@@ -762,12 +801,22 @@ impl RAGBuilder {
         self
     }
 
+    /// Attach a [`RerankerProtocol`] to re-order retrieved chunks in
+    /// [`RAG::aquery`].
+    ///
+    /// Accepts both concrete reranker types and `Arc<dyn RerankerProtocol>`.
+    pub fn reranker(mut self, reranker: impl RerankerProtocol + 'static) -> Self {
+        self.reranker = Some(Arc::new(reranker));
+        self
+    }
+
     /// Build the RAG pipeline
     pub fn build(self) -> Result<RAG> {
         Ok(RAG {
             config: self.config,
             model: self.model.unwrap_or_else(|| "gpt-6-luna".to_string()),
             sources: self.sources,
+            reranker: self.reranker,
         })
     }
 }
@@ -1287,5 +1336,80 @@ mod tests {
         assert_eq!(res.context.chunks[0].content, "rust async runtime tokio scheduling");
         let prompt = &llm_rerank.requests()[0][1].content;
         assert!(prompt.contains("rust async runtime tokio scheduling"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn rag_builder_custom_reranker_reorders_chunks_and_preserves_metadata() {
+        use crate::knowledge::RerankResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct KeywordBoostReranker {
+            needle: String,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl RerankerProtocol for KeywordBoostReranker {
+            async fn rerank(
+                &self,
+                query: &str,
+                mut items: Vec<SearchResultItem>,
+                limit: usize,
+            ) -> Result<RerankResult> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                for item in &mut items {
+                    item.score = if item.text.contains(&self.needle) {
+                        0.98
+                    } else {
+                        0.05
+                    };
+                }
+                items.sort_by(|a, b| best_first(a.score, b.score));
+                items.truncate(limit);
+                Ok(RerankResult {
+                    items,
+                    query: query.to_string(),
+                })
+            }
+        }
+
+        let concrete = Arc::new(KeywordBoostReranker {
+            needle: "shipping".to_string(),
+            calls: AtomicUsize::new(0),
+        });
+        let dyn_reranker: Arc<dyn RerankerProtocol> = concrete.clone();
+
+        let mut kb = Knowledge::new().build().unwrap();
+        kb.add_document(
+            crate::knowledge::Document::new("refunds take five days")
+                .source("refunds.md")
+                .metadata("section", "billing"),
+        )
+        .unwrap();
+        kb.add_document(
+            crate::knowledge::Document::new("refunds follow shipping timelines")
+                .source("shipping.md")
+                .metadata("section", "logistics"),
+        )
+        .unwrap();
+
+        let llm = MockLlmProvider::with_response("See shipping policy [1].");
+        let rag = RAG::new()
+            .config(RAGConfig::new().top_k(1))
+            .reranker(dyn_reranker)
+            .build()
+            .unwrap();
+
+        let result = rag.aquery("refunds take five days", &kb, &llm).await.unwrap();
+        assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.context.chunks.len(), 1);
+        assert_eq!(result.context.chunks[0].source, "shipping.md");
+        assert_eq!(
+            result.context.chunks[0].metadata.get("section").map(String::as_str),
+            Some("logistics")
+        );
+        assert!((result.context.chunks[0].score - 0.98).abs() < f32::EPSILON);
+        assert_eq!(result.citations.len(), 1);
+        assert_eq!(result.citations[0].source, "shipping.md");
     }
 }
