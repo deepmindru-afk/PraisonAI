@@ -19,6 +19,7 @@ Example:
 from __future__ import annotations
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils.mail_tls import mail_tls
 import os
 from typing import Optional, Union, List
 
@@ -352,7 +353,8 @@ def _imap_connect(readonly: bool = True, folder: str = "INBOX"):
     """Connect to IMAP and select ``folder``. Returns (mail, email_addr)."""
     import imaplib
     email_addr, password, imap_server, imap_port = _get_imap_config()
-    mail = imaplib.IMAP4_SSL(imap_server, imap_port)
+    with mail_tls(imap_server) as tls:
+        mail = imaplib.IMAP4_SSL(imap_server, imap_port, ssl_context=tls)
     mail.login(email_addr, password)
     # imaplib sends the name as is and only accepts ASCII: encode it as
     # modified UTF-7 and quote it so "Sent Items" or "Envoyés" stays one argument.
@@ -422,8 +424,8 @@ def _smtp_send_email(to: str, subject: str, body: str, cc: Optional[Union[str, L
         if bcc_list:
             all_recipients.extend(bcc_list)
         
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
-            server.starttls()
+        with mail_tls(smtp_server) as tls, smtplib.SMTP(smtp_server, smtp_port) as server:
+            server.starttls(context=tls)
             server.login(email_addr, password)
             # Send to all recipients (to, cc, bcc)
             server.send_message(msg, to_addrs=all_recipients)
@@ -533,8 +535,8 @@ def _smtp_reply_email(message_id: str, body: str) -> str:
         msg["In-Reply-To"] = search_id
         msg["References"] = search_id
         msg["Auto-Submitted"] = "auto-replied"
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
-            server.starttls()
+        with mail_tls(smtp_server) as tls, smtplib.SMTP(smtp_server, smtp_port) as server:
+            server.starttls(context=tls)
             server.login(email_addr, password)
             server.send_message(msg)
         logger.info(f"Reply sent to {reply_to}")
@@ -690,7 +692,8 @@ def _smtp_draft_email(to: str, subject: str, body: str, cc: Optional[Union[str, 
         if bcc_list:
             msg["Bcc"] = ", ".join(bcc_list)
         
-        mail = imaplib.IMAP4_SSL(imap_server, imap_port)
+        with mail_tls(imap_server) as tls:
+            mail = imaplib.IMAP4_SSL(imap_server, imap_port, ssl_context=tls)
         mail.login(email_addr, password)
         # Gmail uses [Gmail]/Drafts, others use Drafts or DRAFTS
         domain = email_addr.split("@")[-1].lower()

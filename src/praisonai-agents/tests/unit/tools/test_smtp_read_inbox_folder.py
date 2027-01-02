@@ -12,7 +12,7 @@ RAW = b"From: a@example.com\r\nSubject: Hello\r\nDate: Mon, 1 Jan 2024 00:00:00 
 class _FakeIMAP:
     selected = []
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, ssl_context=None):
         pass
 
     def login(self, user, password):

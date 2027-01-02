@@ -76,6 +76,7 @@ class EmailBot(
         EMAIL_IMAP_SERVER: IMAP server (default: imap.gmail.com)
         EMAIL_SMTP_SERVER: SMTP server (default: smtp.gmail.com)
         EMAIL_SENDER_AUTH_SERVER: Mail server whose sender check counts
+        EMAIL_CA_FILE: PEM file with the certificate, or its CA, of a mail server that has its own
     """
     
     _outbound_platform = "email"
@@ -261,6 +262,13 @@ class EmailBot(
             except asyncio.TimeoutError:
                 continue  # Normal timeout, continue polling
     
+    def _connect_imap(self) -> imaplib.IMAP4_SSL:
+        """Open the IMAP connection (sync, runs in executor)."""
+        from praisonaiagents.utils.mail_tls import mail_tls
+
+        with mail_tls(self._imap_server) as tls:
+            return imaplib.IMAP4_SSL(self._imap_server, self._imap_port, ssl_context=tls)
+
     async def _check_new_emails(self) -> None:
         """Check for new unread emails and process them."""
         loop = asyncio.get_event_loop()
@@ -269,7 +277,7 @@ class EmailBot(
             # Connect to IMAP
             imap = await loop.run_in_executor(
                 None,
-                lambda: imaplib.IMAP4_SSL(self._imap_server, self._imap_port)
+                self._connect_imap
             )
             await loop.run_in_executor(
                 None,
@@ -547,8 +555,10 @@ class EmailBot(
     
     def _send_smtp(self, msg: MIMEText, to_addrs: List[str]) -> None:
         """Send email via SMTP (sync, runs in executor)."""
-        with smtplib.SMTP(self._smtp_server, self._smtp_port) as server:
-            server.starttls()
+        from praisonaiagents.utils.mail_tls import mail_tls
+
+        with mail_tls(self._smtp_server) as tls, smtplib.SMTP(self._smtp_server, self._smtp_port) as server:
+            server.starttls(context=tls)
             server.login(self._email_address, self._token)
             server.send_message(msg, to_addrs=to_addrs)
     
@@ -613,7 +623,7 @@ class EmailBot(
             # Test IMAP
             imap = await loop.run_in_executor(
                 None,
-                lambda: imaplib.IMAP4_SSL(self._imap_server, self._imap_port)
+                self._connect_imap
             )
             await loop.run_in_executor(
                 None,

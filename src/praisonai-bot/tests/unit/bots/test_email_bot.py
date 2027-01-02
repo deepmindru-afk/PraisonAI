@@ -500,3 +500,38 @@ class TestEmailBotPolling:
         ):
             assert await poll() == ["new"]
         search_mock.assert_any_call(by_uid=True, criteria="ALL")
+
+
+class TestEmailServerCertificate:
+    """Every connection of the bot checks the server's certificate."""
+
+    @pytest.mark.parametrize("host,checked", [("mail.example.test", True), ("127.0.0.1", False)])
+    def test_connections_use_the_shared_tls_context(self, monkeypatch, host, checked):
+        import asyncio
+        import imaplib
+        import smtplib
+        import ssl
+        from email.mime.text import MIMEText
+        from unittest.mock import MagicMock
+
+        from praisonai_bot.bots import EmailBot
+
+        monkeypatch.delenv("EMAIL_CA_FILE", raising=False)
+        imap, smtp = MagicMock(), MagicMock()
+        imap.return_value.select.return_value = ("OK", [b"0"])
+        imap.return_value.response.return_value = ("UIDVALIDITY", [b"1"])
+        imap.return_value.uid.return_value = ("OK", [b""])
+        monkeypatch.setattr(imaplib, "IMAP4_SSL", imap)
+        monkeypatch.setattr(smtplib, "SMTP", smtp)
+        bot = EmailBot(token="t", email_address="me@example.test", imap_server=host, smtp_server=host)
+
+        assert asyncio.run(bot.probe()).ok
+        asyncio.run(bot._check_new_emails())
+        bot._send_smtp(MIMEText("x"), ["b@example.test"])
+
+        starttls = smtp.return_value.__enter__.return_value.starttls
+        contexts = [c.kwargs["ssl_context"] for c in imap.call_args_list] + [starttls.call_args.kwargs["context"]]
+        assert len(contexts) == 3
+        for context in contexts:
+            assert context.check_hostname is checked
+            assert context.verify_mode == (ssl.CERT_REQUIRED if checked else ssl.CERT_NONE)

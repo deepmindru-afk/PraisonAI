@@ -41,6 +41,7 @@ SWITCHES: Dict[str, Optional[FrozenSet[str]]] = {
     "PRAISON_NO_RULES": frozenset({"1", "true", "yes"}),  # rules can hold restrictions
     "SKILL_WRITE_APPROVAL": frozenset({"0", "false", "no", "off", "disabled"}),
     "SKILL_CAPABILITY_ENFORCEMENT": frozenset({"disabled", "off", "telemetry", "log"}),
+    "EMAIL_CA_FILE": None,  # a certificate that mail connections then trust
 }
 #: Named like a switch but grant nothing: on by default, and an event-loop setting.
 _ORDINARY = frozenset({"PRAISONAI_ALLOW_MODEL_REQUESTS", "PRAISONAI_ALLOW_LOOP_BLOCKING"})
@@ -88,6 +89,8 @@ def is_operator_only(name: str, value: str) -> bool:
     if name in ROOTS:
         inside, folder = os.path.realpath(os.curdir), os.path.realpath(os.path.expanduser(value))
         return bool(value) and folder != inside and not folder.startswith(os.path.join(inside, ""))
+    if name == "EMAIL_CA_FILE":  # a path, so "off" or "0" name a file too
+        return bool(value.strip())
     value = value.strip().lower()
     if name == "PRAISONAI_READ_ONLY":  # on by default, off for any other value
         return value not in {"1", "true", "yes"}
