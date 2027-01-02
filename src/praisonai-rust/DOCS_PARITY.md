@@ -32,7 +32,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Code Execution | 5 | 1 | 132 |
 | ✅ Conditions | 1 | 1 | 165 |
 | ✅ Configuration | 2 | 1 | 209 |
-| ✅ Context Management | 21 | 1 | 143 |
+| ✅ Context Management | 22 | 1 | 143 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 13 | 1 | 64 |
@@ -46,12 +46,12 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Flow | 2 | 1 | 118 |
 | ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
-| ✅ Handoffs | 14 | 1 | 376 |
+| ✅ Handoffs | 15 | 1 | 376 |
 | ✅ Hooks | 14 | 1 | 389 |
 | ✅ Image | 5 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 235 |
 | ✅ Knowledge | 12 | 1 | 175 |
-| ✅ LLM | 16 | 1 | 461 |
+| ✅ LLM | 17 | 1 | 461 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 12 | 1 | 293 |
 | ✅ Memory | 11 | 1 | 273 |
