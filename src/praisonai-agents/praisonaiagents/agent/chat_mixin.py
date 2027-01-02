@@ -5617,6 +5617,66 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         self._run_deferred_session_io(_write)
 
+    def _shared_dispatcher(self):
+        """The cached dispatcher of this agent, created on first use."""
+        if getattr(self, '_unified_dispatcher', None) is None:
+            from ..llm import create_llm_dispatcher
+            # Provider selection based on existing agent configuration
+            if self._using_custom_llm and hasattr(self, 'llm_instance'):
+                dispatcher = create_llm_dispatcher(llm_instance=self.llm_instance)
+            else:
+                # Initialize OpenAI client if not present
+                if not hasattr(self, '_openai_client') or self._openai_client is None:
+                    from ..llm import get_openai_client
+                    self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
+                dispatcher = create_llm_dispatcher(openai_client=self._openai_client, model=self.llm)
+            self._unified_dispatcher = dispatcher
+        return self._unified_dispatcher
+
+    def _dispatch_kwargs(self, dispatcher, *, messages, tools, temperature, stream, reasoning_steps,
+                         task_name, task_description, task_id, response_format, stream_callback,
+                         emit_events, cancel_token, execute_tool_fn) -> Dict[str, Any]:
+        """The arguments of one turn that the sync and async dispatch share."""
+        return dict(
+            cancel_token=cancel_token,
+            messages=messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=getattr(self, 'max_tokens', None),
+            stream=stream,
+            **self._native_reasoning_kwargs(getattr(dispatcher, 'model', None)),
+            **_native_call_kwargs(self),
+            response_format=response_format,
+            execute_tool_fn=execute_tool_fn,
+            console=self.console if (self.verbose or stream) else None,
+            display_fn=self._display_generating if self.verbose else None,
+            stream_callback=stream_callback,
+            emit_events=emit_events,
+            verbose=self.verbose,
+            max_iterations=self._resolve_max_steps(),
+            max_tool_calls_per_turn=self._resolve_max_tool_calls(),
+            output_continuation=getattr(getattr(self, "execution", None), "output_continuation", True),
+            parallel_tool_calls=getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
+            reasoning_steps=reasoning_steps,
+            task_name=task_name,
+            task_description=task_description,
+            task_id=task_id,
+            markdown=self.markdown,
+            agent_name=self.name,
+            agent_role=self.role,
+            agent_tools=(
+                [
+                    t["function"]["name"]
+                    if isinstance(t, dict)
+                    and isinstance(t.get("function"), dict)
+                    and "name" in t["function"]
+                    else getattr(t, "__name__", str(t))
+                    for t in (tools if tools is not None else self.tools or [])
+                ]
+                or None
+            ),
+        )
+
     def _execute_unified_chat_completion(
         self, 
         messages, 
@@ -5638,7 +5698,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         This method provides a unified dispatch for all LLM providers using
         composition for safety and maintainability.
         """
-        from ..llm import create_llm_dispatcher
         from ..llm.unified_adapters import LiteLLMAdapter
         _tool_runs_at_start = self._turn_tool_count()
         # Durable re-injection target for deferred tool results: background jobs
@@ -5651,64 +5710,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         else:
             deferred_sink = None
         
-        # Get or create unified dispatcher
-        if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
-            # Provider selection based on existing agent configuration
-            if self._using_custom_llm and hasattr(self, 'llm_instance'):
-                dispatcher = create_llm_dispatcher(llm_instance=self.llm_instance)
-            else:
-                # Initialize OpenAI client if not present
-                if not hasattr(self, '_openai_client') or self._openai_client is None:
-                    from ..llm import get_openai_client
-                    self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
-                dispatcher = create_llm_dispatcher(openai_client=self._openai_client, model=self.llm)
-            
-            # Cache the dispatcher
-            self._unified_dispatcher = dispatcher
-        
+        self._shared_dispatcher()
         adapter = getattr(self._unified_dispatcher, "adapter", None)
         adapter_kwargs = {"_return_raw_answer": True} if isinstance(adapter, LiteLLMAdapter) else {}
+        if stream_callback is None:
+            _em = _existing_stream_emitter(self)
+            stream_callback = getattr(_em, 'emit', None) if _em is not None else None
+
+        def dispatch(stream):
+            return self._unified_dispatcher.chat_completion(
+                **adapter_kwargs,
+                **self._loop_usage_kwargs(),
+                deferred_history_sink=deferred_sink,
+                **self._dispatch_kwargs(
+                    self._unified_dispatcher, messages=messages, tools=tools, temperature=temperature,
+                    stream=stream, reasoning_steps=reasoning_steps, task_name=task_name,
+                    task_description=task_description, task_id=task_id, response_format=response_format,
+                    stream_callback=stream_callback, emit_events=emit_events, cancel_token=cancel_token,
+                    execute_tool_fn=self._durable_sync_tool_executor(getattr(self, 'execute_tool', None)),
+                ),
+            )
+
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
         if stream is None or stream is True:
             # Auto-detect (stream=None) and explicit stream=True both attempt streaming
             # first; sync adapters raise "Streaming is not supported", which must fall back.
             try:
-                # First attempt: try with streaming enabled for better user experience
-                if stream_callback is None:
-                    _em = _existing_stream_emitter(self)
-                    stream_callback = getattr(_em, 'emit', None) if _em is not None else None
-                final_response = self._unified_dispatcher.chat_completion(
-                    **adapter_kwargs,
-                    **self._loop_usage_kwargs(),
-                    cancel_token=cancel_token,
-                    messages=messages,
-                    tools=tools,
-                    temperature=temperature,
-                    max_tokens=getattr(self, 'max_tokens', None),
-                    stream=True,  # Try streaming first
-                    **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
-                    **_native_call_kwargs(self),
-                    response_format=response_format,
-                    execute_tool_fn=self._durable_sync_tool_executor(
-                        getattr(self, 'execute_tool', None)
-                    ),
-                    console=self.console if (self.verbose or True) else None,  # Enable console for streaming
-                    display_fn=self._display_generating if self.verbose else None,
-                    stream_callback=stream_callback,
-                    emit_events=emit_events,
-                    verbose=self.verbose,
-                    max_iterations=self._resolve_max_steps(),
-                    max_tool_calls_per_turn=self._resolve_max_tool_calls(),
-                    output_continuation=getattr(getattr(self, "execution", None), "output_continuation", True),
-                    parallel_tool_calls=getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
-                    reasoning_steps=reasoning_steps,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id,
-                    agent_name=getattr(self, 'name', 'assistant'),
-                    deferred_history_sink=deferred_sink,
-                )
-                return final_response
+                return dispatch(True)
             except ValueError as e:
                 if "Streaming is not supported" in str(e):
                     # Fallback: retry with non-streaming for sync adapters
@@ -5726,59 +5754,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 logger.debug(f"Agent: Streaming attempt failed, falling back to non-streaming")
                 stream = False  # Set for the main execution below
 
-        # Execute unified dispatch with all necessary parameters
-        # Includes all parameters from both legacy paths to ensure full compatibility
         try:
-            if stream_callback is None:
-                _em = _existing_stream_emitter(self)
-                stream_callback = getattr(_em, 'emit', None) if _em is not None else None
-            final_response = self._unified_dispatcher.chat_completion(
-                **adapter_kwargs,
-                **self._loop_usage_kwargs(),
-                cancel_token=cancel_token,
-                messages=messages,
-                tools=tools,
-                temperature=temperature,
-                max_tokens=getattr(self, 'max_tokens', None),
-                stream=stream,
-                **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
-                **_native_call_kwargs(self),
-                response_format=response_format,
-                execute_tool_fn=self._durable_sync_tool_executor(
-                    getattr(self, 'execute_tool', None)
-                ),
-                console=self.console if (self.verbose or stream) else None,
-                display_fn=self._display_generating if self.verbose else None,
-                stream_callback=stream_callback,
-                emit_events=emit_events,
-                verbose=self.verbose,
-                max_iterations=self._resolve_max_steps(),
-                max_tool_calls_per_turn=self._resolve_max_tool_calls(),
-                output_continuation=getattr(getattr(self, "execution", None), "output_continuation", True),
-                parallel_tool_calls=getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
-                reasoning_steps=reasoning_steps,
-                task_name=task_name,
-                task_description=task_description,
-                task_id=task_id,
-                # Additional parameters from legacy custom LLM path
-                markdown=self.markdown,
-                agent_name=self.name,
-                agent_role=self.role,
-                agent_tools=(
-                    [
-                        t["function"]["name"]
-                        if isinstance(t, dict)
-                        and isinstance(t.get("function"), dict)
-                        and "name" in t["function"]
-                        else getattr(t, "__name__", str(t))
-                        for t in (tools if tools is not None else self.tools or [])
-                    ]
-                    or None
-                ),
-                deferred_history_sink=deferred_sink,
-            )
-            return final_response
-            
+            return dispatch(stream)
         except Exception as e:
             from ..secrets import redact_outbound
             logger.error("Unified chat completion failed: %s", redact_outbound(str(e)))
@@ -5815,7 +5792,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         ``self.llm`` / ``self._unified_dispatcher``, so concurrent async turns on
         the same Agent never observe another turn's fallback model.
         """
-        from ..llm import create_llm_dispatcher
         from ..llm.unified_adapters import LiteLLMAdapter
         _tool_runs_at_start = self._turn_tool_count()
         messages = self._fit_overflow_ceiling(messages, tools)
@@ -5824,24 +5800,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # (async model fallback) is used as-is and never cached onto the
         # instance, so the shared cached dispatcher is left intact for
         # concurrent turns.
-        dispatcher = _dispatcher
-        if dispatcher is None:
-            # Get or create the shared cached dispatcher
-            if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
-                # Provider selection based on existing agent configuration
-                if self._using_custom_llm and hasattr(self, 'llm_instance'):
-                    dispatcher = create_llm_dispatcher(llm_instance=self.llm_instance)
-                else:
-                    # Initialize OpenAI client if not present
-                    if not hasattr(self, '_openai_client') or self._openai_client is None:
-                        from ..llm import get_openai_client
-                        self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
-                    dispatcher = create_llm_dispatcher(openai_client=self._openai_client, model=self.llm)
-
-                # Cache the dispatcher
-                self._unified_dispatcher = dispatcher
-            else:
-                dispatcher = self._unified_dispatcher
+        dispatcher = _dispatcher if _dispatcher is not None else self._shared_dispatcher()
 
         dispatched_model = getattr(dispatcher, "model", None)
         if not isinstance(dispatched_model, str) or not dispatched_model.strip():
@@ -5871,8 +5830,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         else:
             deferred_sink = None
 
-        # Execute unified async dispatch with all necessary parameters
-        # Includes all parameters from both legacy paths to ensure full compatibility
         heard = {"answer_streamed": False}
         try:
             _em = _existing_stream_emitter(self)
@@ -5888,45 +5845,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             }
             dispatch_kwargs = dict(
                 **usage_kwargs,
-                cancel_token=cancel_token,
-                messages=messages,
-                tools=tools,
-                temperature=temperature,
-                max_tokens=getattr(self, 'max_tokens', None),
-                stream=stream,
-                **self._native_reasoning_kwargs(getattr(dispatcher, 'model', None)),
-                **_native_call_kwargs(self),
-                response_format=response_format,
-                execute_tool_fn=self._durable_async_tool_executor(
-                    getattr(self, 'execute_tool_async', None)
-                ),
-                console=self.console if (self.verbose or stream) else None,
-                display_fn=self._display_generating if self.verbose else None,
-                stream_callback=stream_callback,
-                emit_events=emit_events,
-                verbose=self.verbose,
-                max_iterations=self._resolve_max_steps(),
-                max_tool_calls_per_turn=self._resolve_max_tool_calls(),
-                output_continuation=getattr(getattr(self, "execution", None), "output_continuation", True),
-                parallel_tool_calls=getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
-                reasoning_steps=reasoning_steps,
-                task_name=task_name,
-                task_description=task_description,
-                task_id=task_id,
-                # Additional parameters from legacy custom LLM path
-                markdown=self.markdown,
-                agent_name=self.name,
-                agent_role=self.role,
-                agent_tools=(
-                    [
-                        t["function"]["name"]
-                        if isinstance(t, dict)
-                        and isinstance(t.get("function"), dict)
-                        and "name" in t["function"]
-                        else getattr(t, "__name__", str(t))
-                        for t in (tools if tools is not None else self.tools or [])
-                    ]
-                    or None
+                **self._dispatch_kwargs(
+                    dispatcher, messages=messages, tools=tools, temperature=temperature,
+                    stream=stream, reasoning_steps=reasoning_steps, task_name=task_name,
+                    task_description=task_description, task_id=task_id, response_format=response_format,
+                    stream_callback=stream_callback, emit_events=emit_events, cancel_token=cancel_token,
+                    execute_tool_fn=self._durable_async_tool_executor(getattr(self, 'execute_tool_async', None)),
                 ),
             )
             dispatch_kwargs.update(self._helper_request_kwargs(dispatcher))
