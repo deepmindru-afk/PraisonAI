@@ -9,7 +9,7 @@
  * - Condition evaluation
  */
 
-import { evaluateWhen } from '../agent/engine/conditions';
+import { evaluateWhen, NUMBER, QUOTED } from '../agent/engine/conditions';
 import { matchesRegex } from '../utils/matches-regex';
 
 // ============================================================================
@@ -122,22 +122,24 @@ export class ExpressionCondition implements ConditionProtocol {
 
   private evaluateSimple(expr: string, context: Record<string, any>): boolean {
     // Handle simple comparisons
-    const comparisonMatch = expr.match(/^(\w+)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
+    const comparisonMatch = expr.match(/^(\w+)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+)$/);
     if (comparisonMatch) {
       const [, varName, op, valueStr] = comparisonMatch;
       const actualValue = context[varName];
       let expectedValue: any = valueStr.trim();
-      
-      // Parse the expected value
+
+      // Parse the expected value. Numbers read as in a workflow condition
+      // (`evaluateWhen`): `1e3`, `.5`, `5.` and `+5` are numbers there too.
       if (expectedValue === 'true') expectedValue = true;
       else if (expectedValue === 'false') expectedValue = false;
       else if (expectedValue === 'null') expectedValue = null;
-      else if (/^-?\d+$/.test(expectedValue)) expectedValue = parseInt(expectedValue);
-      else if (/^-?\d+\.\d+$/.test(expectedValue)) expectedValue = parseFloat(expectedValue);
-      else if (/^["'].*["']$/.test(expectedValue)) expectedValue = expectedValue.slice(1, -1);
-      
+      else if (NUMBER.test(expectedValue)) expectedValue = parseFloat(expectedValue);
+      else if (QUOTED.test(expectedValue)) expectedValue = expectedValue.slice(1, -1);
+
       switch (op) {
+        case '===':
         case '==': return actualValue === expectedValue;
+        case '!==':
         case '!=': return actualValue !== expectedValue;
         case '>': return actualValue > expectedValue;
         case '<': return actualValue < expectedValue;
