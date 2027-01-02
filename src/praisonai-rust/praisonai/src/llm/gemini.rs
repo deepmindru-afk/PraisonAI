@@ -76,6 +76,7 @@ struct GenerateContent;
 
 impl Wire for GenerateContent {
     const SERVICE: &'static Service = &GEMINI;
+    const PROVIDER_NAME: &'static str = "gcp.gemini";
     const STREAM_QUERY: Option<(&'static str, &'static str)> = Some(("alt", "sse"));
     type Stream = StreamedReply;
 

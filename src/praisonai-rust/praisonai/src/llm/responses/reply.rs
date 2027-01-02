@@ -2218,6 +2218,7 @@ mod tests {
 
     impl Wire for Asks {
         const SERVICE: &'static Service = &OPENAI;
+        const PROVIDER_NAME: &'static str = "openai";
         type Stream = Answer;
 
         fn path(_: &LlmConfig, _: bool) -> Vec<String> {

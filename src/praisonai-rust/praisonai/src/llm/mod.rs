@@ -837,6 +837,12 @@ pub trait LlmProvider: Send + Sync {
 
     /// Get the model name
     fn model(&self) -> &str;
+
+    /// Canonical OpenTelemetry `gen_ai.provider.name` identifier when known
+    /// (e.g. `"openai"`, `"anthropic"`, `"gcp.gemini"`).
+    fn provider_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A shared LLM provider is a provider, so one `Arc<dyn LlmProvider>` can be
@@ -881,6 +887,56 @@ impl<T: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<T> {
 
     fn model(&self) -> &str {
         (**self).model()
+    }
+
+    fn provider_name(&self) -> Option<&str> {
+        (**self).provider_name()
+    }
+}
+
+/// Resolve the canonical OpenTelemetry `gen_ai.provider.name` identifier.
+///
+/// Prefers [`LlmProvider::provider_name`] when non-empty and otherwise infers
+/// from the model prefix (`claude` -> `"anthropic"`, `gemini` -> `"gcp.gemini"`,
+/// `gpt-` / `o1` / `o3` / `o4` -> `"openai"`, fallback `"unknown"`).
+pub(crate) fn infer_provider_name<'a>(provider: &'a dyn LlmProvider, model: &str) -> &'a str {
+    if let Some(name) = provider.provider_name().filter(|n| !n.trim().is_empty()) {
+        return name;
+    }
+    let trimmed = model.trim();
+    if let Some((vendor, rest)) = trimmed.split_once('/') {
+        if vendor.eq_ignore_ascii_case("anthropic") {
+            return "anthropic";
+        }
+        if vendor.eq_ignore_ascii_case("gemini") || vendor.eq_ignore_ascii_case("google") {
+            return "gcp.gemini";
+        }
+        if vendor.eq_ignore_ascii_case("openai") {
+            return "openai";
+        }
+        return infer_provider_from_model_name(rest);
+    }
+    infer_provider_from_model_name(trimmed)
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn infer_provider_from_model_name(model: &str) -> &'static str {
+    if starts_with_ignore_ascii_case(model, "claude") {
+        "anthropic"
+    } else if starts_with_ignore_ascii_case(model, "gemini") {
+        "gcp.gemini"
+    } else if starts_with_ignore_ascii_case(model, "gpt-")
+        || starts_with_ignore_ascii_case(model, "o1")
+        || starts_with_ignore_ascii_case(model, "o3")
+        || starts_with_ignore_ascii_case(model, "o4")
+    {
+        "openai"
+    } else {
+        "unknown"
     }
 }
 
@@ -1156,6 +1212,46 @@ mod tests {
             assert_eq!(reply.content, expected);
         }
         assert_eq!(provider.requests().len(), 4);
+    }
+
+    #[test]
+    fn provider_name_defaults_and_inference() {
+        let openai = OpenAiProvider::new(LlmConfig::new("gpt-6-luna"));
+        let responses = OpenAiResponsesProvider::new(LlmConfig::new("gpt-6-luna"));
+        let anthropic = AnthropicProvider::new(LlmConfig::new("claude-opus-5-6"));
+        let gemini = GeminiProvider::new(LlmConfig::new("gemini-4-argon"));
+        let mock = MockLlmProvider::new();
+
+        assert_eq!(openai.provider_name(), Some("openai"));
+        assert_eq!(responses.provider_name(), Some("openai"));
+        assert_eq!(anthropic.provider_name(), Some("anthropic"));
+        assert_eq!(gemini.provider_name(), Some("gcp.gemini"));
+        assert_eq!(mock.provider_name(), None);
+
+        let arc_provider: std::sync::Arc<dyn LlmProvider> = std::sync::Arc::new(anthropic);
+        assert_eq!(arc_provider.provider_name(), Some("anthropic"));
+        assert_eq!(
+            infer_provider_name(arc_provider.as_ref(), "anything"),
+            "anthropic"
+        );
+
+        assert_eq!(infer_provider_name(&mock, "claude-3-5-sonnet"), "anthropic");
+        assert_eq!(
+            infer_provider_name(&mock, "anthropic/claude-opus-5-6"),
+            "anthropic"
+        );
+        assert_eq!(infer_provider_name(&mock, "gemini-2.5-pro"), "gcp.gemini");
+        assert_eq!(
+            infer_provider_name(&mock, "google/gemini-4-argon"),
+            "gcp.gemini"
+        );
+        assert_eq!(infer_provider_name(&mock, "gpt-6-luna"), "openai");
+        assert_eq!(infer_provider_name(&mock, "o1-preview"), "openai");
+        assert_eq!(infer_provider_name(&mock, "o3-mini"), "openai");
+        assert_eq!(infer_provider_name(&mock, "o4-mini"), "openai");
+        assert_eq!(infer_provider_name(&mock, "openai/gpt-4o"), "openai");
+        assert_eq!(infer_provider_name(&mock, "llama-3.3-70b"), "unknown");
+        assert_eq!(infer_provider_name(&mock, ""), "unknown");
     }
 
     #[tokio::test]

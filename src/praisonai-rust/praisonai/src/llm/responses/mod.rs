@@ -74,6 +74,7 @@ struct Responses;
 
 impl Wire for Responses {
     const SERVICE: &'static Service = &OPENAI;
+    const PROVIDER_NAME: &'static str = "openai";
     const FALLBACKS: &'static [Fallback] = request::FALLBACKS;
     const REPAIRS: &'static [Fallback] = request::REPAIRS;
     type Stream = reply::Answer;

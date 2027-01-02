@@ -560,6 +560,13 @@ impl LlmProvider for FailoverProvider {
     fn model(&self) -> &str {
         &self.model
     }
+
+    /// The provider name of the first provider, whichever one answers.
+    fn provider_name(&self) -> Option<&str> {
+        self.providers
+            .first()
+            .and_then(|(_, provider)| provider.provider_name())
+    }
 }
 
 #[cfg(test)]

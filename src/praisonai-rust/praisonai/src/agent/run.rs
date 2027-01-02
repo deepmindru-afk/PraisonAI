@@ -32,8 +32,8 @@ use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput, IS_REASONING};
 use crate::llm::{
-    forget_context, without_fence, ImageInput, LlmEvent, LlmProvider, LlmRequest, LlmResponse,
-    Message, OutputSchema, ToolCall, Usage,
+    forget_context, infer_provider_name, without_fence, ImageInput, LlmEvent, LlmProvider,
+    LlmRequest, LlmResponse, Message, OutputSchema, ToolCall, Usage,
 };
 use crate::memory::Memory;
 use crate::session::{SessionMessage, SessionStore};
@@ -386,23 +386,71 @@ impl Engine {
         events: Emitter,
         output: Progress,
     ) -> Result<RunOutput> {
-        // Tools and the history commit run as Tokio tasks, which panic without
-        // a runtime. Say so before any model call is paid for.
-        tokio::runtime::Handle::try_current()
-            .map_err(|_| Error::config("an agent must be run inside a Tokio runtime"))?;
+        let model = self.llm.model();
+        let provider_name = infer_provider_name(self.llm.as_ref(), model);
+        let otel_name = format!("invoke_agent {}", self.name);
+        let span = tracing::info_span!(
+            "invoke_agent",
+            otel.name = otel_name.as_str(),
+            otel.kind = "internal",
+            gen_ai.operation.name = "invoke_agent",
+            gen_ai.agent.name = self.name.as_ref(),
+            gen_ai.agent.id = self.id.as_str(),
+            gen_ai.provider.name = provider_name,
+            gen_ai.request.model = model,
+            gen_ai.usage.input_tokens = tracing::field::Empty,
+            gen_ai.usage.output_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
+            gen_ai.usage.reasoning.output_tokens = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+        );
+        let record_span = span.clone();
+        async move {
+            let mut cancel_guard = CancelGuard::new(record_span.clone());
 
-        let engine = Arc::clone(&self);
-        as_tool::within(&engine.id, async move {
-            let run = Arc::clone(&self).drive(prompt, images, schema, events, &output);
-            match run.await {
-                Ok(()) => Ok(output.take()),
-                Err(error) => {
-                    let error = output.interrupted(error);
-                    self.on_error(&error).await;
-                    Err(error)
-                }
+            // Tools and the history commit run as Tokio tasks, which panic without
+            // a runtime. Say so before any model call is paid for.
+            if let Err(error) = tokio::runtime::Handle::try_current()
+                .map_err(|_| Error::config("an agent must be run inside a Tokio runtime"))
+            {
+                cancel_guard.finish();
+                record_span.record("otel.status_code", "ERROR");
+                record_span.record("error.type", error_type_name(&error));
+                return Err(error);
             }
-        })
+
+            let engine = Arc::clone(&self);
+            as_tool::within(&engine.id, async move {
+                let run = Arc::clone(&self).drive(prompt, images, schema, events, &output);
+                match run.await {
+                    Ok(()) => {
+                        cancel_guard.finish();
+                        let run_output = output.take();
+                        if let Some(usage) = run_output.usage.as_ref() {
+                            record_usage(&record_span, usage);
+                        }
+                        record_span.record("otel.status_code", "OK");
+                        Ok(run_output)
+                    }
+                    Err(error) => {
+                        cancel_guard.finish();
+                        let usage = output.lock().usage.clone();
+                        if let Some(usage) = usage.as_ref() {
+                            record_usage(&record_span, usage);
+                        }
+                        let error = output.interrupted(error);
+                        record_span.record("otel.status_code", "ERROR");
+                        record_span.record("error.type", error_type_name(&error));
+                        self.on_error(&error).await;
+                        Err(error)
+                    }
+                }
+            })
+            .await
+        }
+        .instrument(span)
         .await
     }
 
@@ -594,6 +642,57 @@ impl Engine {
         events: &Emitter,
         use_stream: bool,
     ) -> Result<LlmResponse> {
+        let model = self.llm.model();
+        let provider_name = infer_provider_name(self.llm.as_ref(), model);
+        let otel_name = format!("chat {model}");
+        let span = tracing::info_span!(
+            "chat",
+            otel.name = otel_name.as_str(),
+            otel.kind = "client",
+            gen_ai.operation.name = "chat",
+            gen_ai.provider.name = provider_name,
+            gen_ai.request.model = model,
+            gen_ai.response.finish_reasons = tracing::field::Empty,
+            gen_ai.usage.input_tokens = tracing::field::Empty,
+            gen_ai.usage.output_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
+            gen_ai.usage.reasoning.output_tokens = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+        );
+        let record_span = span.clone();
+        async move {
+            let mut cancel_guard = CancelGuard::new(record_span.clone());
+            let outcome = self.call_model_inner(request, events, use_stream).await;
+            cancel_guard.finish();
+            match &outcome {
+                Ok(reply) => {
+                    if let Some(reason) = reply.finish_reason.as_deref() {
+                        record_span.record("gen_ai.response.finish_reasons", reason);
+                    }
+                    if let Some(usage) = reply.usage.as_ref() {
+                        record_usage(&record_span, usage);
+                    }
+                    record_span.record("otel.status_code", "OK");
+                }
+                Err(error) => {
+                    record_span.record("otel.status_code", "ERROR");
+                    record_span.record("error.type", error_type_name(error));
+                }
+            }
+            outcome
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn call_model_inner(
+        &self,
+        request: LlmRequest<'_>,
+        events: &Emitter,
+        use_stream: bool,
+    ) -> Result<LlmResponse> {
         if !use_stream {
             let reply = self.llm.respond(request).await?;
             emit_text(events, &reply.content).await;
@@ -649,7 +748,7 @@ impl Engine {
                     record.arguments = arguments.clone();
                     record.started = true;
                 }
-                let mut result = match self.run_tool(tool, arguments.clone()).await {
+                let mut result = match self.run_tool(&call, tool, arguments.clone()).await {
                     Ok(value) => ToolResult::success(call.name(), value),
                     Err(error) => ToolResult::failure(call.name(), error.to_string()),
                 };
@@ -736,35 +835,78 @@ impl Engine {
 
     /// Run a tool in its own task: a panic stays inside it, and a tool that
     /// blocks its thread does not hold up the others on a multi-thread runtime.
-    async fn run_tool(&self, tool: Arc<dyn Tool>, arguments: Value) -> Result<Value> {
-        // A JoinSet aborts its task when dropped, i.e. on timeout or cancellation.
-        let mut task = JoinSet::new();
-        let work = as_tool::carry(async move { tool.execute(arguments).await });
-        task.spawn(crate::handoff::inherit_scope(work).in_current_span());
+    async fn run_tool(
+        &self,
+        call: &ToolCall,
+        tool: Arc<dyn Tool>,
+        arguments: Value,
+    ) -> Result<Value> {
+        let tool_name = call.name();
+        let otel_name = format!("execute_tool {tool_name}");
+        let span = tracing::info_span!(
+            "execute_tool",
+            otel.name = otel_name.as_str(),
+            otel.kind = "internal",
+            gen_ai.operation.name = "execute_tool",
+            gen_ai.tool.name = tool_name,
+            gen_ai.tool.call.id = call.id.as_str(),
+            otel.status_code = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+        );
+        let record_span = span.clone();
+        async move {
+            let mut cancel_guard = CancelGuard::new(record_span.clone());
 
-        let joined = match self.limits.timeout {
-            Some(limit) => tokio::time::timeout(limit, task.join_next())
-                .await
-                .map_err(|_| {
-                    Error::tool(format!(
-                        "the tool timed out after {limit:?}; it may have done part of its work"
-                    ))
-                })?,
-            None => task.join_next().await,
-        };
-        match joined {
-            Some(Ok(outcome)) => outcome,
-            Some(Err(error)) if error.is_panic() => {
-                let panic = error.into_panic();
-                let detail = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("no message");
-                Err(Error::tool(format!("the tool panicked: {detail}")))
+            // A JoinSet aborts its task when dropped, i.e. on timeout or cancellation.
+            let mut task = JoinSet::new();
+            let work = as_tool::carry(async move { tool.execute(arguments).await });
+            task.spawn(crate::handoff::inherit_scope(work).instrument(record_span.clone()));
+
+            let joined = match self.limits.timeout {
+                Some(limit) => match tokio::time::timeout(limit, task.join_next()).await {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        cancel_guard.finish();
+                        record_span.record("otel.status_code", "ERROR");
+                        record_span.record("error.type", "timeout");
+                        return Err(Error::tool(format!(
+                            "the tool timed out after {limit:?}; it may have done part of its work"
+                        )));
+                    }
+                },
+                None => task.join_next().await,
+            };
+            cancel_guard.finish();
+            match joined {
+                Some(Ok(Ok(value))) => {
+                    record_span.record("otel.status_code", "OK");
+                    Ok(value)
+                }
+                Some(Ok(Err(error))) => {
+                    record_span.record("otel.status_code", "ERROR");
+                    record_span.record("error.type", error_type_name(&error));
+                    Err(error)
+                }
+                Some(Err(error)) if error.is_panic() => {
+                    let panic = error.into_panic();
+                    let detail = panic
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("no message");
+                    record_span.record("otel.status_code", "ERROR");
+                    record_span.record("error.type", "panic");
+                    Err(Error::tool(format!("the tool panicked: {detail}")))
+                }
+                _ => {
+                    record_span.record("otel.status_code", "ERROR");
+                    record_span.record("error.type", "cancelled");
+                    Err(Error::tool("the tool was stopped before it finished"))
+                }
             }
-            _ => Err(Error::tool("the tool was stopped before it finished")),
         }
+        .instrument(span)
+        .await
     }
 
     /// Store a finished turn as one unit.
@@ -855,6 +997,90 @@ impl Engine {
         tokio::spawn(storing)
             .await
             .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?
+    }
+}
+
+/// Records `otel.status_code = "ERROR"` and `error.type = "cancelled"` if an
+/// instrumented future is dropped before completing.
+struct CancelGuard {
+    span: tracing::Span,
+    finished: bool,
+}
+
+impl CancelGuard {
+    fn new(span: tracing::Span) -> Self {
+        Self {
+            span,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.span.record("otel.status_code", "ERROR");
+            self.span.record("error.type", "cancelled");
+        }
+    }
+}
+
+fn record_usage(span: &tracing::Span, usage: &Usage) {
+    span.record("gen_ai.usage.input_tokens", u64::from(usage.prompt_tokens));
+    span.record(
+        "gen_ai.usage.output_tokens",
+        u64::from(usage.completion_tokens),
+    );
+    if let Some(cached) = usage.cached_tokens {
+        span.record("gen_ai.usage.cache_read.input_tokens", u64::from(cached));
+    }
+    if let Some(created) = usage.cache_creation_tokens {
+        span.record(
+            "gen_ai.usage.cache_creation.input_tokens",
+            u64::from(created),
+        );
+    }
+    if let Some(reasoning) = usage.reasoning_tokens {
+        span.record(
+            "gen_ai.usage.reasoning.output_tokens",
+            u64::from(reasoning),
+        );
+    }
+}
+
+/// Coarse static error category for the `error.type` span attribute. Never
+/// includes raw error messages, user text, tool payloads, or secrets.
+fn error_type_name(error: &Error) -> &'static str {
+    match error {
+        Error::Agent(_) => "agent",
+        Error::MaxIterations(_) => "max_iterations",
+        Error::InvalidOutput { .. } => "invalid_output",
+        Error::RunInterrupted { source, .. } | Error::WithContext { source, .. } => {
+            error_type_name(source)
+        }
+        Error::Tool(_) => "tool",
+        Error::Llm(_) => "llm",
+        Error::LlmFailure(failure) => match failure.kind {
+            LlmErrorKind::Timeout => "timeout",
+            _ => "llm",
+        },
+        Error::Unsupported(_) => "unsupported",
+        Error::Memory(_) => "memory",
+        Error::Workflow(_) | Error::AgentFailures(_) => "workflow",
+        Error::Handoff(crate::handoff::HandoffError::Timeout { .. }) => "timeout",
+        Error::Handoff(_) => "handoff",
+        Error::Config(_) => "config",
+        Error::Embedding(_) => "embedding",
+        Error::Serialization(_) => "serialization",
+        Error::Yaml(_) => "yaml",
+        Error::Http(err) if err.is_timeout() => "timeout",
+        Error::Http(_) => "http",
+        Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => "timeout",
+        Error::Io(_) => "io",
     }
 }
 

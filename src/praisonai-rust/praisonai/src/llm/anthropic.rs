@@ -81,6 +81,7 @@ struct Messages;
 
 impl Wire for Messages {
     const SERVICE: &'static Service = &ANTHROPIC;
+    const PROVIDER_NAME: &'static str = "anthropic";
 
     /// Models up to 4.5 think only with a budget.
     const FALLBACKS: &'static [Fallback] = &[Fallback {

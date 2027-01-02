@@ -453,6 +453,7 @@ struct ChatCompletions;
 
 impl Wire for ChatCompletions {
     const SERVICE: &'static Service = &OPENAI;
+    const PROVIDER_NAME: &'static str = "openai";
     const FALLBACKS: &'static [Fallback] = FALLBACKS;
     const REPAIRS: &'static [Fallback] = REPAIRS;
     type Stream = StreamedReply;

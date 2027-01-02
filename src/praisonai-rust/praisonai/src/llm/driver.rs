@@ -33,6 +33,9 @@ pub(super) trait Wire: Send + Sync + 'static {
     /// Where it is and how to sign in.
     const SERVICE: &'static Service;
 
+    /// Canonical OpenTelemetry `gen_ai.provider.name` identifier.
+    const PROVIDER_NAME: &'static str;
+
     /// What to change when a server refuses a parameter that the caller did not
     /// ask for.
     const FALLBACKS: &'static [Fallback] = &[];
@@ -148,6 +151,10 @@ macro_rules! impl_provider {
 
             fn model(&self) -> &str {
                 &self.0.config.model
+            }
+
+            fn provider_name(&self) -> Option<&str> {
+                Some(self.0.provider_name())
             }
         }
     };
@@ -288,6 +295,11 @@ impl<W: Wire> Driver<W> {
     /// See [`Wire::supports_output_schema`].
     pub fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
         W::supports_output_schema(&self.config, request)
+    }
+
+    /// Canonical OpenTelemetry `gen_ai.provider.name` identifier.
+    pub fn provider_name(&self) -> &'static str {
+        W::PROVIDER_NAME
     }
 
     /// Check the settings. Fails before any network use.
