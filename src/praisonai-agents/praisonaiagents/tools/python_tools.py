@@ -743,6 +743,36 @@ def _require_python_tool_dependency(package: str) -> None:
         raise ImportError(f"{package} package is not available. Please install it using: pip install {package}")
 
 
+def _run_isolated(start: str, args: List[str], folder: str, **options: Any) -> subprocess.CompletedProcess:
+    """Start a formatter or linter in its own Python process (-I), from the given new folder."""
+    import site
+    if site.ENABLE_USER_SITE:  # -I leaves out packages from pip install --user
+        start = f"import site; site.addsitedir({site.getusersitepackages()!r}); {start}"
+    return subprocess.run(
+        [sys.executable, "-I", "-c", start, *args], cwd=folder,
+        capture_output=True, encoding="utf-8", errors="replace", timeout=120, **options,
+    )
+
+
+# Reads one job from stdin. The last output line is the answer.
+_FORMAT_SCRIPT = """import json, sys
+job = json.load(sys.stdin)
+sys.path += job["paths"]  # after the installed packages
+try:
+    if job["style"] == "black":
+        import black
+        mode = black.FileMode(line_length=job["line_length"])
+        answer = {"code": black.format_str(job["code"], mode=mode)}
+    else:
+        import autopep8
+        options = {"max_line_length": job["line_length"]}
+        answer = {"code": autopep8.fix_code(job["code"], options=options)}
+except Exception as e:
+    answer = {"error": str(e)}
+print("\\n" + json.dumps(answer))
+"""
+
+
 class PythonTools:
     """Tools for Python code analysis, formatting, and linting.
 
@@ -835,6 +865,8 @@ class PythonTools:
     ) -> Optional[str]:
         """Format Python code according to style guide.
 
+        The formatter runs in its own process and does not load modules from the working folder.
+
         Args:
             code: Python code to format
             style: Formatting style ('black' or 'pep8')
@@ -849,22 +881,23 @@ class PythonTools:
             return None
         _require_python_tool_dependency(package)
         try:
-            if style == 'black':
-                import black
-                return black.format_str(
-                    code,
-                    mode=black.FileMode(
-                        line_length=line_length
-                    )
-                )
-            else:  # pep8
-                import autopep8
-                return autopep8.fix_code(
-                    code,
-                    options={
-                        'max_line_length': line_length
-                    }
-                )
+            # The formatter is also found where this process added a path, except the working folder.
+            here = os.path.realpath(os.getcwd())
+            paths = [p for p in sys.path
+                     if isinstance(p, str) and os.path.isabs(p) and os.path.realpath(p) != here]
+            job = {"code": code, "style": style, "line_length": line_length, "paths": paths}
+            with tempfile.TemporaryDirectory() as folder:
+                done = _run_isolated(_FORMAT_SCRIPT, [], folder, input=json.dumps(job))
+            if done.returncode or not done.stdout.strip():
+                reason = done.stderr.strip().splitlines()[-1:] or [f"exit code {done.returncode}"]
+                raise RuntimeError(f"{package} did not run: {reason[0]}")
+            answer = json.loads(done.stdout.splitlines()[-1])
+            if "error" in answer:
+                raise RuntimeError(answer["error"])
+            return answer["code"]
+        except subprocess.TimeoutExpired:
+            logger.error("Error formatting code: %s did not finish within 120 seconds", package)
+            return None
         except Exception as e:
             error_msg = f"Error formatting code: {str(e)}"
             logger.error(error_msg)
@@ -888,19 +921,14 @@ class PythonTools:
         try:
             # pylint runs in its own process and in a new folder, with an empty
             # settings file, so the result depends only on the given code and the installed packages.
-            import site
-            start = "from pylint import run_pylint; run_pylint()"
-            if site.ENABLE_USER_SITE:  # -I leaves out packages from pip install --user
-                start = f"import site; site.addsitedir({site.getusersitepackages()!r}); {start}"
             with tempfile.TemporaryDirectory() as folder:
                 for name, text in (("snippet.py", code), ("pylintrc", "")):
                     with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
                         f.write(text)
-                done = subprocess.run(
-                    [sys.executable, "-I", "-c", start, "--rcfile=pylintrc",
-                     "--output-format=json", "snippet.py"],
-                    cwd=folder, env={**os.environ, "PYLINTHOME": folder},
-                    capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                done = _run_isolated(
+                    "from pylint import run_pylint; run_pylint()",
+                    ["--rcfile=pylintrc", "--output-format=json", "snippet.py"],
+                    folder, env={**os.environ, "PYLINTHOME": folder},
                 )
             if not done.stdout.strip():
                 reason = done.stderr.strip().splitlines()[-1:] or [f"exit code {done.returncode}"]
