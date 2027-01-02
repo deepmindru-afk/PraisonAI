@@ -505,3 +505,159 @@ class TestRuntimeContractDefaults:
         with pytest.raises(asyncio.TimeoutError):
             run(asyncio.wait_for(bot.probe(), 0.05))
         assert not bot.connected
+
+
+class MemoryBackend:
+    """In-memory OutboundDeliveryProtocol for the delivery_backend seam."""
+
+    def __init__(self, log=None, decline=False, broken=False):
+        self.rows = {}
+        self.log = [] if log is None else log
+        self.decline = decline
+        self.broken = broken
+
+    async def enqueue(self, idempotency_key, target, payload, metadata=None):
+        if self.broken:
+            raise OSError("disk full")
+        if self.decline:
+            return ""
+        key = f"{target}:{idempotency_key}"
+        self.rows[key] = {"target": target, "payload": payload, "status": "pending"}
+        self.log.append(("stored", payload["content"]))
+        return key
+
+    async def mark_sent(self, key):
+        self.rows[key]["status"] = "sent"
+        return True
+
+    async def mark_failed(self, key, error, permanent=False):
+        self.rows[key].update(
+            status="permanent_failure" if permanent else "failed", error=error
+        )
+        return True
+
+    async def drain(self, sender, limit=None):
+        succeeded = failed = 0
+        for key, row in list(self.rows.items()):
+            if row["status"] not in ("pending", "failed"):
+                continue
+            try:
+                ok = await sender(row["target"], row["payload"])
+            except Exception as exc:
+                await self.mark_failed(key, str(exc), permanent=True)
+                failed += 1
+                continue
+            if ok:
+                await self.mark_sent(key)
+                succeeded += 1
+            else:
+                failed += 1
+        return succeeded, failed
+
+
+class StoredBot(RecordingBot):
+    """RecordingBot that logs sends next to the backend's stores."""
+
+    retry_base_delay = 0
+
+    def __init__(self, backend=None, error=None, retryable=True):
+        super().__init__()
+        self.error = error
+        self.retryable = retryable
+        self.seen = []
+        if backend is not None:
+            self.delivery_backend = backend
+
+    async def send(self, chat_id, content, *, reply_to=None, metadata=None):
+        if self.delivery_backend is not None:
+            self.delivery_backend.log.append(("send", content))
+        self.seen.append((chat_id, content, reply_to, metadata))
+        if self.error:
+            return SendResult(
+                ok=False, chat_id=chat_id, error=self.error, retryable=self.retryable
+            )
+        return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+
+
+TWO_CHUNKS = "first paragraph\n\nsecond paragraph"
+
+
+class TestDeliveryBackend:
+    def test_no_backend_by_default(self):
+        assert BasePlatformAdapter.delivery_backend is None
+        assert run(RecordingBot().drain_outbox()) == (0, 0)
+
+    def test_each_chunk_is_stored_before_its_send_and_marked_sent(self):
+        backend = MemoryBackend()
+        bot = StoredBot(backend)
+        result = run(
+            bot.deliver(7, TWO_CHUNKS, reply_to="r1", metadata={"thread_id": "t"})
+        )
+        assert result.status == "sent"
+        assert result.message_ids == ["m1", "m2"]
+        assert [step for step, _ in backend.log] == ["stored", "send", "stored", "send"]
+        first, second = backend.rows.values()
+        assert {first["status"], second["status"]} == {"sent"}
+        assert first["target"] == "7"
+        assert first["payload"] == {
+            "chat_id": 7, "content": "first paragraph", "reply_to": "r1",
+            "metadata": {"thread_id": "t"},
+        }
+        assert second["payload"]["reply_to"] is None
+
+    def test_temporary_failure_is_queued_and_the_next_chunk_is_tried(self):
+        backend = MemoryBackend()
+        result = run(StoredBot(backend, error="timeout").deliver("c", TWO_CHUNKS))
+        assert result.ok and result.status == "queued"
+        assert [row["status"] for row in backend.rows.values()] == ["failed", "failed"]
+
+    def test_permanent_failure_is_not_queued(self):
+        backend = MemoryBackend()
+        bot = StoredBot(backend, error="forbidden", retryable=False)
+        result = run(bot.deliver("c", TWO_CHUNKS))
+        assert not result.ok and not result.queued
+        assert [row["status"] for row in backend.rows.values()] == ["permanent_failure"]
+
+    @pytest.mark.parametrize("fault", ["decline", "broken"])
+    def test_backend_that_stores_nothing_changes_nothing(self, fault):
+        backend = MemoryBackend(**{fault: True})
+        bot = StoredBot(backend, error="timeout")
+        result = run(bot.deliver("c", "hi"))
+        assert not result.ok and result.error == "timeout"
+        assert len(bot.seen) == bot.max_retries
+
+    def test_a_failed_update_does_not_hide_the_send(self):
+        class Forgetful(MemoryBackend):
+            async def mark_sent(self, key):
+                raise OSError("disk full")
+
+        assert run(StoredBot(Forgetful()).deliver("c", "hi")).status == "sent"
+
+    def test_drain_sends_the_stored_chunk_once_without_storing_it_again(self):
+        backend = MemoryBackend()
+        bot = StoredBot(backend, error="timeout")
+        run(bot.deliver(7, "**bold**", reply_to="r1", metadata={"thread_id": "t"}))
+        bot.error, bot.seen = None, []
+        bot.format_message = lambda text: "formatted twice"
+        assert run(bot.drain_outbox()) == (1, 0)
+        assert bot.seen == [(7, "bold", "r1", {"thread_id": "t"})]
+        assert len(backend.rows) == 1
+        assert run(bot.drain_outbox()) == (0, 0)
+
+    def test_drain_does_not_retry_a_permanent_failure(self):
+        backend = MemoryBackend()
+        bot = StoredBot(backend, error="timeout")
+        run(bot.deliver("c", "hi"))
+        bot.error, bot.retryable = "forbidden", False
+        assert run(bot.drain_outbox()) == (0, 1)
+        assert [row["status"] for row in backend.rows.values()] == ["permanent_failure"]
+
+    def test_drain_of_a_later_mixin_still_runs_without_a_backend(self):
+        class Drains:
+            async def drain_outbox(self):
+                return 3, 1
+
+        class Mixed(RecordingBot, Drains):
+            pass
+
+        assert run(Mixed().drain_outbox()) == (3, 1)

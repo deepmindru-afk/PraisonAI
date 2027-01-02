@@ -332,6 +332,10 @@ class Bot:
         self._attach_gateway_runtime(adapter)
         self._apply_pending_commands(adapter)
 
+        from ._adapter_backend import attach_delivery_backend
+
+        attach_delivery_backend(adapter, self._platform, self.token or self._account)
+
         return adapter
 
     def _apply_pending_commands(self, adapter: Any) -> None:

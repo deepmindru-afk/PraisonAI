@@ -58,9 +58,12 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 from .protocols import HealthResult, PlatformCapabilities, ProbeResult
+
+if TYPE_CHECKING:
+    from ..gateway.protocols import OutboundDeliveryProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -495,6 +498,9 @@ class BasePlatformAdapter(ABC):
     max_retries: int = 3
     #: Base backoff (seconds) for exponential retry when no ``retry_after``.
     retry_base_delay: float = 0.5
+    #: Durable store for outgoing messages; ``None`` keeps them in memory only.
+    #: ``praisonai-bot`` attaches one when it builds the adapter.
+    delivery_backend: Optional["OutboundDeliveryProtocol"] = None
     # ------------------------------------------------------------------ #
     # Required contract — subclasses MUST implement these four primitives. #
     # ------------------------------------------------------------------ #
@@ -847,6 +853,10 @@ class BasePlatformAdapter(ABC):
 
         Non-text (dict) content is passed straight through to :meth:`send`
         without chunking/formatting.
+
+        With a :attr:`delivery_backend`, each chunk is stored before it is
+        sent, and a retryable failure is reported as ``queued``. A long reply
+        that is uploaded as a file is not stored.
         """
         if typing and self.supports_typing:
             try:
@@ -1003,7 +1013,7 @@ class BasePlatformAdapter(ABC):
 
         aggregate = SendResult(ok=True, chat_id=chat_id)
         for index, chunk in enumerate(chunks):
-            result = await self._send_with_retry(
+            result = await self._send_and_store(
                 chat_id,
                 chunk,
                 reply_to=reply_to if index == 0 else None,
@@ -1026,6 +1036,79 @@ class BasePlatformAdapter(ABC):
                 aggregate.message_id = result.message_id
         aggregate.metadata = {"chunks": len(chunks)}
         return aggregate
+
+    async def _send_and_store(
+        self,
+        chat_id: Any,
+        content: Union[str, Dict[str, Any]],
+        *,
+        reply_to: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+    ) -> SendResult:
+        """:meth:`_send_with_retry`, recorded in :attr:`delivery_backend` if set."""
+        backend = self.delivery_backend
+        key = ""
+        if backend is not None:
+            import uuid
+
+            try:
+                key = await backend.enqueue(
+                    uuid.uuid4().hex,
+                    str(chat_id),
+                    {"chat_id": chat_id, "content": content,
+                     "reply_to": reply_to, "metadata": metadata},
+                )
+            except Exception:
+                logger.warning(
+                    "Could not store an outgoing message; sending it without the store",
+                    exc_info=True,
+                )
+
+        result = await self._send_with_retry(
+            chat_id, content, reply_to=reply_to, metadata=metadata
+        )
+        if not key:  # no backend, or it declined or failed to store
+            return result
+        try:
+            if result.ok:
+                await backend.mark_sent(key)
+            else:
+                await backend.mark_failed(
+                    key, result.error or "send failed", permanent=not result.retryable
+                )
+        except Exception:
+            logger.warning("Could not update a stored outgoing message", exc_info=True)
+        if not result.ok and result.retryable:
+            return SendResult(ok=True, chat_id=chat_id, queued=True)
+        return result
+
+    async def drain_outbox(self) -> Tuple[int, int]:
+        """Send what :attr:`delivery_backend` still holds.
+
+        Returns:
+            ``(succeeded, failed)``; ``(0, 0)`` without a backend.
+        """
+        backend = self.delivery_backend
+        if backend is None:
+            # A mixin after this class in the MRO may drain its own outbox.
+            parent = getattr(super(), "drain_outbox", None)
+            return await parent() if parent else (0, 0)
+
+        async def sender(target: str, payload: Dict[str, Any]) -> bool:
+            # Not deliver(): the chunk is already formatted and stored.
+            result = await self._send_with_retry(
+                payload.get("chat_id", target),
+                payload["content"],
+                reply_to=payload.get("reply_to"),
+                metadata=payload.get("metadata"),
+            )
+            if not result.ok and not result.retryable:
+                error = RuntimeError(result.error or "send failed")
+                error._no_retry = True  # OutboundQueue: do not try this again
+                raise error
+            return result.ok
+
+        return await backend.drain(sender)
 
     async def _send_with_retry(
         self,

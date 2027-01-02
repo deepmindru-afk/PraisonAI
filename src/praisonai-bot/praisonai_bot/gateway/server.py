@@ -12863,6 +12863,11 @@ class WebSocketGateway:
                 await self._replay_outbound_dlq(bot)
             except Exception as exc:  # pragma: no cover — recovery is best-effort
                 logger.debug("Outbound crash-recovery task failed: %s", exc)
+            if getattr(bot, "delivery_backend", None) is not None:
+                try:
+                    await bot.drain_outbox()
+                except Exception as exc:  # pragma: no cover — recovery is best-effort
+                    logger.warning("Could not send stored messages: %s", type(exc).__name__)
             # Once more after the claim timeout: only then is a claim from
             # another host (an earlier container) known to be lost.
             session = getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
@@ -13826,6 +13831,9 @@ class WebSocketGateway:
             from praisonai_bot.bots.bot import Bot
 
             Bot._verify_capability_contract(adapter)
+            from praisonai_bot.bots._adapter_backend import attach_delivery_backend
+
+            attach_delivery_backend(adapter, channel_type, token)
             return adapter
         except Exception as exc:
             logger.warning(
