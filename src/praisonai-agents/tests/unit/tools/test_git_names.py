@@ -180,3 +180,20 @@ def test_the_commits_of_the_named_branch_are_checked_not_those_of_head(tmp_path)
     result = github_commit_and_push("mine", branch="feature", repo_path=str(mine))
     assert "authored by someone else" in result
     assert "feature" not in _git("branch", "--list", cwd=origin)
+
+
+def test_a_push_to_another_branch_in_step_with_its_remote_is_not_refused(tmp_path):
+    origin, mine = _clone(tmp_path)
+    for name in ("feature-a", "feature-b"):
+        _git("checkout", "-q", "-b", name, "main", cwd=mine)
+        (mine / f"{name}.txt").write_text(name + "\n")
+        _git("add", f"{name}.txt", cwd=mine)
+        _git("commit", "-q", "-m", name, cwd=mine)
+        _git("push", "-q", "-u", "origin", name, cwd=mine)
+    _git("checkout", "-q", "feature-a", cwd=mine)
+    (mine / "f.txt").write_text("2\n")
+
+    result = github_commit_and_push("second", branch="feature-b", repo_path=str(mine))
+
+    assert result.endswith("to branch 'feature-b'")
+    assert _subjects(origin, "refs/heads/feature-b") == ["second", "feature-b", "first"]
