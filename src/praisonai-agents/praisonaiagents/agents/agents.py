@@ -1,5 +1,6 @@
 import os
 import time
+import functools
 import json
 import logging
 import collections
@@ -10,7 +11,7 @@ from praisonaiagents._logging import get_logger
 from typing import Any, Deque, Dict, Literal, Optional, List, Tuple, Callable, Union, overload
 from ..main import display_error, TaskOutput
 from ..agent.agent import Agent
-from ..agent.durable import RepeatKeys
+from ..agent.durable import TeamRepeatKeys
 from ..llm.model_providers import DEFAULT_MODEL
 from ..task.task import Task
 from ..process.process import Process, find_branches, task_choices
@@ -956,6 +957,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         warnings.warn(message, UserWarning, stacklevel=3)
         return multi_agent_cls(**carried)
+
+    # Idempotency keys, kept over a resume. Made on first use, also for a team built without __init__.
+    _tool_keys = functools.cached_property(lambda self: TeamRepeatKeys())
 
     def __init__(
         self,
@@ -2071,7 +2075,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
-        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
+        # A tool call that a retry or a resume repeats keeps its idempotency key. What
+        # rebuilds the keys must be on disk before a tool can run.
+        if self._tool_keys.session_id is not None and not self._tool_keys.saved:
+            await asyncio.to_thread(self._save_tool_keys)
+        tool_keys = self._tool_keys.for_task(task_id)
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
@@ -2102,6 +2110,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     
                     task.status = "completed"
                     task._last_error = None
+                    self._tool_keys.completed(task_id)  # its next run, as in a loop, gets new keys
                     if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
@@ -2833,6 +2842,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         with self._guard_execution():
             fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
+            if self._tool_keys.ended:
+                self._tool_keys.new_run()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
@@ -2840,9 +2851,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self._agent_histories(fresh):
                     result = await self._astart_impl(content=content, return_dict=return_dict, **kwargs)
                     self._mark_run_status(_run)
+                    if self._tool_keys.saved:  # a task that finished gets new keys if it runs again
+                        await asyncio.to_thread(self._save_tool_keys)
                     return result
             finally:
                 self._previous_run_finished = True
+                self._tool_keys.ended = True
 
     async def _astart_impl(self, content=None, return_dict=False, **kwargs):
         # Track execution via telemetry
@@ -2968,7 +2982,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         task_max = _task_retry_limit(self, task)
         attempt_limit = 1 if task_max == 0 else task_max
         retries = 0
-        tool_keys = RepeatKeys()  # a tool call that a retry repeats keeps its idempotency key
+        # A tool call that a retry or a resume repeats keeps its idempotency key. What
+        # rebuilds the keys must be on disk before a tool can run.
+        if self._tool_keys.session_id is not None and not self._tool_keys.saved:
+            self._save_tool_keys()
+        tool_keys = self._tool_keys.for_task(task_id)
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
@@ -2999,6 +3017,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     
                     task.status = "completed"
                     task._last_error = None
+                    self._tool_keys.completed(task_id)  # its next run, as in a loop, gets new keys
                     if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
@@ -3247,6 +3266,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         with self._guard_execution():
             fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
+            if self._tool_keys.ended:
+                self._tool_keys.new_run()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
@@ -3255,9 +3276,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                     result = self._start_impl(content=content, return_dict=return_dict,
                                               output=output, **kwargs)
                     self._mark_run_status(_run)
+                    if self._tool_keys.saved:  # a task that finished gets new keys if it runs again
+                        self._save_tool_keys()
                     return result
             finally:
                 self._previous_run_finished = True
+                self._tool_keys.ended = True
 
     def _replay_name(self) -> str:
         """Run label for Replay: the team's name, else its agents joined ("A + B")."""
@@ -4071,6 +4095,20 @@ class AgentTeam(SpawnAnnounceProtocol):
         except Exception:
             return value
 
+    def _save_tool_keys(self) -> None:
+        """Write what the run's idempotency keys follow from, next to the team checkpoint."""
+        keys = self._tool_keys
+        try:
+            from ..session.store import get_default_session_store
+            with keys.lock:
+                keys.saved = bool(get_default_session_store().update_session_metadata(
+                    keys.session_id, team_tool_keys=keys.record(self._task_set_fingerprint())
+                ))
+            if not keys.saved:
+                logger.warning(f"Tool key save reported no write for {keys.session_id}")
+        except Exception as e:  # never fail a run on save
+            logger.warning(f"Tool key save failed for {keys.session_id}: {e}")
+
     def save_session_state(self, session_id: str, include_memory: bool = True) -> bool:
         """Persist team session state for deterministic resume (Issue #3635).
 
@@ -4086,17 +4124,23 @@ class AgentTeam(SpawnAnnounceProtocol):
         Returns ``True`` when the durable write succeeded, ``False`` otherwise,
         so callers can tell whether a resumable state actually reached disk.
         """
+        self._tool_keys.session_id = session_id
+        # Read before the task state: a task that finishes in between then runs
+        # again with its keys, not with new ones.
+        tool_keys = self._tool_keys.record(self._task_set_fingerprint())
         state_data = self._team_state_payload(session_id)
 
         # Primary, durable path: SessionStore (locked, atomic, memory-independent).
         durable_saved = False
         try:
             from ..session.store import get_default_session_store
-            durable_saved = bool(
-                get_default_session_store().update_session_metadata(
-                    session_id, team_session_state=state_data
+            with self._tool_keys.lock:
+                durable_saved = bool(
+                    get_default_session_store().update_session_metadata(
+                        session_id, team_session_state=state_data, team_tool_keys=tool_keys
+                    )
                 )
-            )
+                self._tool_keys.saved = durable_saved
             if not durable_saved:
                 logger.warning(
                     f"Durable team session save reported no write for {session_id}"
@@ -4129,12 +4173,18 @@ class AgentTeam(SpawnAnnounceProtocol):
         ``shared_memory`` semantic lookup only for sessions written before this
         durable path existed, preserving backward compatibility.
         """
+        # From now on the team has a session; only a saved record brings back keys.
+        self._tool_keys.session_id = session_id
+        self._tool_keys.new_run()
+
         # Primary, durable path: SessionStore lookup by exact session_id.
         try:
             from ..session.store import get_default_session_store
             store = get_default_session_store()
             if store.session_exists(session_id):
                 metadata = store.get_session(session_id).metadata or {}
+                # Saved before the first tool ran, so there may be no task state yet.
+                self._tool_keys.restore(metadata.get("team_tool_keys"), self._task_set_fingerprint())
                 state_data = metadata.get("team_session_state")
                 if isinstance(state_data, dict) and "state" in state_data:
                     with self._state_lock:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
@@ -44,11 +45,13 @@ class RepeatKeys:
 
     The n-th call of a tool with the same arguments gets the same key in every
     attempt. A further call, or one with other arguments, gets a new key.
+    With a ``seed`` the keys follow from it, so another process can rebuild them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, seed: Optional[List[Any]] = None) -> None:
         self._lock = threading.Lock()
         self._keys: Dict[str, List[str]] = {}
+        self._seed = seed
 
     @contextlib.contextmanager
     def attempt(self):
@@ -59,27 +62,76 @@ class RepeatKeys:
         finally:
             _active_repeat_keys.reset(token)
 
-    def key(self, used: Dict[str, int], function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+    def key(self, used: Dict[str, int], function_name: str, arguments: Any, new_key: Callable[[], str],
+            taken: Any = ()) -> str:
         try:
             call = json.dumps([function_name, arguments], sort_keys=True, default=repr)
         except (TypeError, ValueError):
             return new_key()  # arguments that cannot be compared
         with self._lock:
             count = used.get(call, 0)
-            used[call] = count + 1
             keys = self._keys.setdefault(call, [])
-            if count == len(keys):
-                keys.append(new_key())
-            return keys[count]
+            while True:
+                if count == len(keys):
+                    keys.append(new_key() if self._seed is None else self._derive(call, count))
+                key = keys[count]
+                count += 1
+                # ``taken`` are the journalled keys of a resumed durable run, whose calls are not counted here.
+                if self._seed is None or key not in taken:
+                    break
+            used[call] = count
+            return key
+
+    def _derive(self, call: str, count: int) -> str:
+        return hashlib.sha256(json.dumps([self._seed, call, count]).encode()).hexdigest()[:32]
 
 
-def repeat_key(function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+class TeamRepeatKeys:
+    """What the idempotency keys of a team run follow from, saved with the team checkpoint.
+
+    A team with a session derives each key from a random base of the run, the task and
+    how often that task was completed before, so a resumed team gives the unfinished
+    task its keys again. A team without a session keeps random keys.
+    """
+
+    def __init__(self) -> None:
+        self.session_id: Optional[str] = None
+        self.lock = threading.Lock()  # one writer of the saved record at a time
+        self.new_run()
+
+    def new_run(self) -> None:
+        self._base = uuid4().hex
+        self._completed: Dict[str, int] = {}
+        self.saved = False  # whether this run has written its record
+        self.ended = False
+
+    def for_task(self, task_id: Any) -> RepeatKeys:
+        if self.session_id is None:
+            return RepeatKeys()
+        task = str(task_id)
+        return RepeatKeys([self._base, task, self._completed.get(task, 0)])
+
+    def completed(self, task_id: Any) -> None:
+        self._completed[str(task_id)] = self._completed.get(str(task_id), 0) + 1
+
+    def record(self, fingerprint: str) -> Dict[str, Any]:
+        return {"base": self._base, "completed": dict(self._completed), "tasks_fingerprint": fingerprint}
+
+    def restore(self, record: Any, fingerprint: str) -> None:
+        """Take over a saved record, unless it is of another task set."""
+        self.new_run()
+        if isinstance(record, dict) and record.get("tasks_fingerprint") == fingerprint and record.get("base"):
+            self._base = record["base"]
+            self._completed = dict(record.get("completed") or {})
+
+
+def repeat_key(function_name: str, arguments: Any, new_key: Callable[[], str], taken: Any = ()) -> str:
     """The key of this call in an earlier attempt of the running task, else ``new_key()``."""
     active = _active_repeat_keys.get()
     if active is None:
         return new_key()
     keys, used = active
-    return keys.key(used, function_name, arguments, new_key)
+    return keys.key(used, function_name, arguments, new_key, taken)
 
 
 def _json_safe(value: Any) -> Any:
@@ -258,6 +310,9 @@ class DurableRunContext:
         # calls of every reply the same ids ("call_0"), so an id names no call.
         self._journalled_results: Dict[str, Tuple[str, Any]] = {}
         self._used_call_ids = set()
+        self._journalled_keys = {
+            event.payload.get("idempotency_key") for event in events if event.kind == KIND_TOOL_CALL
+        } if replaying else set()
         self._pending_by_call_id: Dict[str, Tuple[int, str, Dict[str, Any], str]] = {}
         self._pending_by_fingerprint: Dict[str, Tuple[int, str, Dict[str, Any], str]] = {}
         # Names of in-flight tool calls (journalled tool_call with no tool_result
@@ -496,7 +551,7 @@ class DurableRunContext:
                 call_id = f"{call_id}-{seq}"
             self._used_call_ids.add(call_id)
             idempotency_key = repeat_key(
-                function_name, arguments, lambda: f"{self.run_id}:{seq}:{function_name}")
+                function_name, arguments, lambda: f"{self.run_id}:{seq}:{function_name}", self._journalled_keys)
             safe_arguments = _json_safe(arguments)
             message = {
                 "role": "assistant",
