@@ -17,6 +17,7 @@ from typing import Optional, List, Dict, Any, AsyncIterator
 
 from ._process import communicate, end_async_process, ends_with_program, running
 from ._sessions import FolderSessions
+from ._text_cli import clean_env
 
 logger = logging.getLogger(__name__)
 
@@ -445,13 +446,4 @@ class ClaudeCodeBackend:
     
     def _get_env(self) -> Dict[str, str]:
         """Get environment with sanitization."""
-        env = dict(os.environ)
-        
-        # Clear specified environment variables
-        for var in self.config.clear_env:
-            env.pop(var, None)
-        
-        # Add custom environment variables
-        env.update(self.config.env)
-        
-        return env
+        return clean_env(self.config)
