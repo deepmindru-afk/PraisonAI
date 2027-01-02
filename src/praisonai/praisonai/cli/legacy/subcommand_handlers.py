@@ -839,19 +839,17 @@ def _check_sensitive_content(self, diff_content: str, staged_files: list) -> lis
                 issues.append((file_path, "Sensitive Extension", ext))
                 break
     
-    # Only scan diff content if it's not too large (performance guard)
-    if len(diff_content) < 50000:
-        patterns = _get_sensitive_patterns()
-        # Scan only added lines (lines starting with +)
-        for line in diff_content.split('\n'):
-            if line.startswith('+') and not line.startswith('+++'):
-                for pattern, issue_type in patterns:
-                    match = pattern.search(line)
-                    if match:
-                        # Truncate match for display
-                        matched_text = match.group(0)[:50] + '...' if len(match.group(0)) > 50 else match.group(0)
-                        issues.append(("diff", issue_type, matched_text))
-                        break  # One issue per line is enough
+    # Scan every added line, whatever the size of the diff
+    patterns = _get_sensitive_patterns()
+    for line in diff_content.split('\n'):
+        if line.startswith('+') and not line.startswith('+++'):
+            for pattern, issue_type in patterns:
+                match = pattern.search(line)
+                if match:
+                    # Truncate match for display
+                    matched_text = match.group(0)[:50] + '...' if len(match.group(0)) > 50 else match.group(0)
+                    issues.append(("diff", issue_type, matched_text))
+                    break  # One issue per line is enough
     
     return issues
 
@@ -933,7 +931,8 @@ def handle_commit_command(self, args: list):
         
         # Get detailed diff for context
         diff_result = subprocess.run(
-            ["git", "diff", "--cached"],
+            # Plain patch text, independent of color or external diff settings
+            ["git", "diff", "--cached", "--no-color", "--no-ext-diff"],
             capture_output=True,
             encoding="utf-8",
             errors="replace"
