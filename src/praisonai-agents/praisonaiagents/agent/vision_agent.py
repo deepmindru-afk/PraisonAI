@@ -178,6 +178,16 @@ class VisionAgent(_MediaAgentHelpers):
                     "image_url": {"url": image, "detail": detail}
                 }
     
+    def _vision_params(self, prompt, images, detail, model, kwargs) -> Dict[str, Any]:
+        """The request that asks ``prompt`` about ``images``, for the sync and async methods."""
+        content = [{"type": "text", "text": prompt}]
+        content.extend(self._build_image_content(image, detail) for image in images)
+        params = self._get_model_params(model)
+        params["messages"] = [{"role": "user", "content": content}]
+        params["max_tokens"] = self._vision_config.max_tokens
+        params.update(kwargs)
+        return params
+    
     def analyze(
         self,
         image: str,
@@ -210,18 +220,7 @@ class VisionAgent(_MediaAgentHelpers):
         """
         prompt = prompt or "Analyze this image in detail. Describe what you see, including objects, colors, composition, and any text or data present."
         
-        params = self._get_model_params(model)
-        params["messages"] = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    self._build_image_content(image, detail)
-                ]
-            }
-        ]
-        params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
-        params.update(kwargs)
+        params = self._vision_params(prompt, [image], detail, model, kwargs)
         
         if self.verbose:
             self.console.print(f"[cyan]Analyzing image with {params['model']}...[/cyan]")
@@ -304,14 +303,7 @@ class VisionAgent(_MediaAgentHelpers):
         
         prompt = prompt or f"Compare these {len(images)} images. Describe their similarities and differences in detail."
         
-        content = [{"type": "text", "text": prompt}]
-        for i, img in enumerate(images):
-            content.append(self._build_image_content(img, detail))
-        
-        params = self._get_model_params(model)
-        params["messages"] = [{"role": "user", "content": content}]
-        params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
-        params.update(kwargs)
+        params = self._vision_params(prompt, images, detail, model, kwargs)
         
         if self.verbose:
             self.console.print(f"[cyan]Comparing {len(images)} images with {params['model']}...[/cyan]")
@@ -370,18 +362,7 @@ Return ONLY the extracted text, no additional commentary."""
         """Async version of analyze()."""
         prompt = prompt or "Analyze this image in detail."
         
-        params = self._get_model_params(model)
-        params["messages"] = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    self._build_image_content(image, detail)
-                ]
-            }
-        ]
-        params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
-        params.update(kwargs)
+        params = self._vision_params(prompt, [image], detail, model, kwargs)
         
         response = await self.litellm.acompletion(**self._fit_params(params))
         return response.choices[0].message.content
@@ -400,14 +381,7 @@ Return ONLY the extracted text, no additional commentary."""
         detail = kwargs.pop("detail", None)
         model = kwargs.pop("model", None)
         
-        content = [{"type": "text", "text": prompt}]
-        for img in images:
-            content.append(self._build_image_content(img, detail))
-        
-        params = self._get_model_params(model)
-        params["messages"] = [{"role": "user", "content": content}]
-        params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
-        params.update(kwargs)
+        params = self._vision_params(prompt, images, detail, model, kwargs)
         
         response = await self.litellm.acompletion(**self._fit_params(params))
         return response.choices[0].message.content

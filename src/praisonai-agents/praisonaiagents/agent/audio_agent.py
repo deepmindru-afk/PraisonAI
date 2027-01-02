@@ -175,6 +175,26 @@ class AudioAgent(_MediaAgentHelpers):
             api_base, self.DEFAULT_TTS_MODEL, kwargs.get("custom_llm_provider")
         )
     
+    def _speech_params(self, text, voice, speed, response_format, model, kwargs) -> Dict[str, Any]:
+        """The request of ``speech`` and ``aspeech``: a call's option, else the config's when it is not the default."""
+        config = self._audio_config
+        params = self._get_model_params(model)
+        params["input"] = text
+        params["voice"] = voice or config.voice
+        
+        if speed is not None:
+            params["speed"] = speed
+        elif config.speed != 1.0:
+            params["speed"] = config.speed
+            
+        if response_format:
+            params["response_format"] = response_format
+        elif config.response_format != "mp3":
+            params["response_format"] = config.response_format
+        
+        params.update(kwargs)
+        return params
+    
     def speech(
         self,
         text: str,
@@ -209,22 +229,7 @@ class AudioAgent(_MediaAgentHelpers):
         # Resolve model
         model = model or self.llm or self._default_speech_model(kwargs)
         
-        # Build params
-        params = self._get_model_params(model)
-        params["input"] = text
-        params["voice"] = voice or self._audio_config.voice
-        
-        if speed is not None:
-            params["speed"] = speed
-        elif self._audio_config.speed != 1.0:
-            params["speed"] = self._audio_config.speed
-            
-        if response_format:
-            params["response_format"] = response_format
-        elif self._audio_config.response_format != "mp3":
-            params["response_format"] = self._audio_config.response_format
-        
-        params.update(kwargs)
+        params = self._speech_params(text, voice, speed, response_format, model, kwargs)
         
         if self.verbose:
             self.console.print(f"[cyan]Generating speech with {model}...[/cyan]")
@@ -251,21 +256,7 @@ class AudioAgent(_MediaAgentHelpers):
         """Async version of speech()."""
         model = model or self.llm or self._default_speech_model(kwargs)
         
-        params = self._get_model_params(model)
-        params["input"] = text
-        params["voice"] = voice or self._audio_config.voice
-        
-        if speed is not None:
-            params["speed"] = speed
-        elif self._audio_config.speed != 1.0:
-            params["speed"] = self._audio_config.speed
-            
-        if response_format:
-            params["response_format"] = response_format
-        elif self._audio_config.response_format != "mp3":
-            params["response_format"] = self._audio_config.response_format
-        
-        params.update(kwargs)
+        params = self._speech_params(text, voice, speed, response_format, model, kwargs)
         
         response = await aspeech(self.litellm, **params)
         

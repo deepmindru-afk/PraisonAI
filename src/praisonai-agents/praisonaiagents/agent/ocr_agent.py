@@ -120,6 +120,19 @@ class OCRAgent(_MediaAgentHelpers):
         else:
             return {"type": "document_url", "document_url": source}
     
+    def _ocr_params(self, source, include_image_base64, pages, image_limit, model, kwargs) -> Dict[str, Any]:
+        """The request of ``extract`` and ``aextract``: a call's option, else the config's when it is set."""
+        params = self._get_model_params(model)
+        params["document"] = self._build_document(source)
+        options = {"include_image_base64": include_image_base64, "pages": pages, "image_limit": image_limit}
+        for name, value in options.items():
+            if value is None:
+                value = getattr(self._ocr_config, name) or None
+            if value is not None:
+                params[name] = value
+        params.update(kwargs)
+        return params
+    
     def extract(
         self,
         source: str,
@@ -153,26 +166,7 @@ class OCRAgent(_MediaAgentHelpers):
         """
         model = model or self.llm
         
-        params = self._get_model_params(model)
-        params["document"] = self._build_document(source)
-        
-        # Apply config values
-        if include_image_base64 is not None:
-            params["include_image_base64"] = include_image_base64
-        elif self._ocr_config.include_image_base64:
-            params["include_image_base64"] = self._ocr_config.include_image_base64
-            
-        if pages is not None:
-            params["pages"] = pages
-        elif self._ocr_config.pages:
-            params["pages"] = self._ocr_config.pages
-            
-        if image_limit is not None:
-            params["image_limit"] = image_limit
-        elif self._ocr_config.image_limit:
-            params["image_limit"] = self._ocr_config.image_limit
-        
-        params.update(kwargs)
+        params = self._ocr_params(source, include_image_base64, pages, image_limit, model, kwargs)
         
         if self.verbose:
             self.console.print(f"[cyan]Extracting text with {model}...[/cyan]")
@@ -196,27 +190,19 @@ class OCRAgent(_MediaAgentHelpers):
         """Async version of extract()."""
         model = model or self.llm
         
-        params = self._get_model_params(model)
-        params["document"] = self._build_document(source)
-        
-        if include_image_base64 is not None:
-            params["include_image_base64"] = include_image_base64
-        elif self._ocr_config.include_image_base64:
-            params["include_image_base64"] = self._ocr_config.include_image_base64
-            
-        if pages is not None:
-            params["pages"] = pages
-        elif self._ocr_config.pages:
-            params["pages"] = self._ocr_config.pages
-            
-        if image_limit is not None:
-            params["image_limit"] = image_limit
-        elif self._ocr_config.image_limit:
-            params["image_limit"] = self._ocr_config.image_limit
-        
-        params.update(kwargs)
+        params = self._ocr_params(source, include_image_base64, pages, image_limit, model, kwargs)
         
         return await self.litellm.aocr(**params)
+    
+    @staticmethod
+    def _page_text(response) -> str:
+        """The markdown of all pages, or the response itself as text."""
+        if hasattr(response, 'pages'):
+            return "\n\n".join(
+                page.markdown for page in response.pages 
+                if hasattr(page, 'markdown')
+            )
+        return str(response)
     
     # Convenience methods
     def read(self, source: str, **kwargs) -> str:
@@ -230,22 +216,9 @@ class OCRAgent(_MediaAgentHelpers):
             Extracted text as markdown string
         """
         response = self.extract(source, **kwargs)
-        
-        # Combine all pages into markdown
-        if hasattr(response, 'pages'):
-            return "\n\n".join(
-                page.markdown for page in response.pages 
-                if hasattr(page, 'markdown')
-            )
-        return str(response)
+        return self._page_text(response)
     
     async def aread(self, source: str, **kwargs) -> str:
         """Async version of read()."""
         response = await self.aextract(source, **kwargs)
-        
-        if hasattr(response, 'pages'):
-            return "\n\n".join(
-                page.markdown for page in response.pages 
-                if hasattr(page, 'markdown')
-            )
-        return str(response)
+        return self._page_text(response)
