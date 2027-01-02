@@ -2708,6 +2708,23 @@ class WebSocketGateway:
                 return None
             return resolve(_extract_request_token(request))
 
+        def _limit_covers(limit: Optional[List[str]], agent_name: Optional[str]) -> bool:
+            """Whether an ``agents`` limit covers an approval's or grant's agent.
+
+            Both hold the agent's name, so every registered agent of that name
+            must be in the limit.
+            """
+            if limit is None:
+                return True
+            ids = [i for i, a in list(self._agents.items()) if getattr(a, "name", None) == agent_name]
+            return bool(agent_name and ids) and all(i in limit for i in ids)
+
+        def _outside_agent_limit() -> JSONResponse:
+            return JSONResponse(
+                {"error": "your access is limited to listed agents, so this change must name one of them"},
+                status_code=403,
+            )
+
         def _require_scope(request, scope: OperatorScope) -> Optional[JSONResponse]:
             """Return a 403 response if the request lacks ``scope``, else None."""
             scopes = _resolve_operator_scopes(request)
@@ -3231,10 +3248,14 @@ class WebSocketGateway:
                     status_code=429,
                 )
 
+            limit = _resolve_operator_agents(request)
             return JSONResponse({
-                "pending": _approval_mgr.list_pending(
-                    visible_to=_resolve_operator_identity(request),
-                ),
+                "pending": [
+                    p for p in _approval_mgr.list_pending(
+                        visible_to=_resolve_operator_identity(request),
+                    )
+                    if _limit_covers(limit, p["agent_name"])
+                ],
                 "allow_list": _approval_mgr.allowlist.list(),
             })
 
@@ -3283,7 +3304,15 @@ class WebSocketGateway:
                 resolver=_resolve_operator_identity(request),
             )
 
-            found = _approval_mgr.resolve(request_id, resolution)
+            limit, covered = _resolve_operator_agents(request), True
+            if limit is not None:
+                pending = _approval_mgr.get_pending(request_id)
+                covered = pending is not None and _limit_covers(limit, pending.agent_name)
+                # A grant for every agent is more than a limited operator may give.
+                if covered and resolution.allow_always and not resolution.scope_to_agent:
+                    return _outside_agent_limit()
+
+            found = covered and _approval_mgr.resolve(request_id, resolution)
             if not found:
                 return JSONResponse(
                     {"error": "Request not found, already resolved, or "
@@ -3319,7 +3348,11 @@ class WebSocketGateway:
                 )
                 if callable(list_scoped):
                     try:
-                        resp["grants"] = list_scoped()
+                        limit = _resolve_operator_agents(request)
+                        resp["grants"] = [
+                            g for g in list_scoped()
+                            if g["agent_id"] == "*" or _limit_covers(limit, g["agent_id"])
+                        ]
                     except Exception:
                         logger.exception("Failed to list scoped approval grants")
                 return JSONResponse(resp)
@@ -3360,6 +3393,10 @@ class WebSocketGateway:
                         status_code=400,
                     )
                 agent_id = agent_id.strip()
+
+            # Without an agent_id the change is for every agent.
+            if not _limit_covers(_resolve_operator_agents(request), agent_id):
+                return _outside_agent_limit()
 
             if request.method == "POST":
                 if agent_id and hasattr(_approval_mgr.allowlist, "add_scoped"):
