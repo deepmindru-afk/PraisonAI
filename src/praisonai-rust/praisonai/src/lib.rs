@@ -470,6 +470,10 @@ pub use praisonai_derive::tool;
 // Needed to implement the async traits (`Tool`, `LlmProvider`, ...)
 pub use async_trait::async_trait;
 
+// Re-export `schemars` when the opt-in `schemars` feature is enabled.
+#[cfg(feature = "schemars")]
+pub use schemars;
+
 /// Compiles the examples of the README and of AGENTS.md as doc tests. Not in the
 /// published package, which does not have these files (see `build.rs`).
 #[cfg(all(doctest, in_workspace))]

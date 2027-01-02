@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 435 | **Rust Features:** 741 | **Parity:** 66.2%
+> **Python Features:** 435 | **Rust Features:** 745 | **Parity:** 66.2%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 435 |
-| Rust Features | 741 |
+| Rust Features | 745 |
 | **Actual Gap Count** | **147** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.2%** |
@@ -187,6 +187,7 @@
 - ✅ `FailoverManager`
 - ✅ `FailoverProvider`
 - ✅ `FailoverStatus`
+- ✅ `FallbackParamSchema`
 - ✅ `FastContext`
 - ✅ `FastContextConfig`
 - ✅ `FastContextResult`
@@ -358,6 +359,7 @@
 - ✅ `PLANNING_PRESETS`
 - ✅ `PRAISON_COLORS`
 - ✅ `Parallel`
+- ✅ `ParamSchema`
 - ✅ `ParityAgentOSProtocol`
 - ✅ `ParityAgents`
 - ✅ `ParityApprovalCallback`
@@ -474,6 +476,7 @@
 - ✅ `SandboxResult`
 - ✅ `SandboxStatus`
 - ✅ `SandboxStatusInfo`
+- ✅ `SchemarsParamSchema`
 - ✅ `ScopeRequiredError`
 - ✅ `SearchResult`
 - ✅ `SearchResultItem`
@@ -763,6 +766,7 @@
 - ✅ `validate_keys`
 - ✅ `validate_tool_name`
 - ✅ `when`
+- ✅ `with_description`
 
 ## N/A (Rust Language Limitations)
 

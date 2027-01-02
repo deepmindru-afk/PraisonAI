@@ -70,11 +70,14 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
     let mut function: ItemFn = syn::parse2(item)?;
     check_signature(&function)?;
 
+    let krate = &options.krate;
+    let support = quote!(#krate::tools::macro_support);
+
     let params = function
         .sig
         .inputs
         .iter_mut()
-        .map(param)
+        .map(|arg| param(arg, &support))
         .collect::<Result<Vec<_>>>()?;
 
     let fn_name = &function.sig.ident;
@@ -91,8 +94,6 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
         .or_else(|| Some(doc_text(&function.attrs)).filter(|d| !d.is_empty()))
         .unwrap_or_else(|| format!("Tool: {tool_name}"));
 
-    let krate = &options.krate;
-    let support = quote!(#krate::tools::macro_support);
     let vis = &function.vis;
     let await_ = function.sig.asyncness.map(|_| quote!(.await));
     let struct_name = format_ident!("{}Tool", type_name(&tool_name), span = fn_name.span());
@@ -133,12 +134,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
 
     let keys = params.iter().map(|p| &p.key);
     let schemas = params.iter().map(|p| {
-        let mut fields = p.lowered.schema.clone();
-        if !p.doc.is_empty() {
+        let expr = &p.lowered.schema;
+        if p.doc.is_empty() {
+            quote!(#expr)
+        } else {
             let doc = &p.doc;
-            fields.push(("description", quote!(#doc)));
+            quote!(#support::with_description(#expr, #doc))
         }
-        schema::render(&fields)
     });
     let required = params
         .iter()
@@ -176,7 +178,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
                 // One `json!` per parameter: a single one for all of them hits the
                 // compiler's recursion limit at a few dozen.
                 #support::object_schema(
-                    [#((#keys, #support::serde_json::json!(#schemas))),*],
+                    [#((#keys, #schemas)),*],
                     &[#(#required),*],
                 )
             }
@@ -220,7 +222,7 @@ fn check_signature(function: &ItemFn) -> Result<()> {
     Ok(())
 }
 
-fn param(input: &mut FnArg) -> Result<Param> {
+fn param(input: &mut FnArg, support: &TokenStream) -> Result<Param> {
     let FnArg::Typed(input) = input else {
         return Err(Error::new_spanned(input, "unexpected `self`"));
     };
@@ -232,7 +234,7 @@ fn param(input: &mut FnArg) -> Result<Param> {
         ));
     };
     let key = pat.ident.unraw().to_string();
-    let lowered = schema::lower(&input.ty)?;
+    let lowered = schema::lower(&input.ty, support)?;
     let doc = doc_text(&input.attrs);
     // rustc rejects doc comments on parameters, so they must not be re-emitted.
     input.attrs.retain(|a| !a.path().is_ident("doc"));

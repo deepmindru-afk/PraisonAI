@@ -6,7 +6,7 @@
   "status": "IN_PROGRESS",
   "summary": {
     "pythonCoreFeatures": 435,
-    "rustFeatures": 741,
+    "rustFeatures": 745,
     "gapCount": 151,
     "parityPercentage": 65.3
   },
@@ -617,6 +617,7 @@
       "FailoverManager",
       "FailoverProvider",
       "FailoverStatus",
+      "FallbackParamSchema",
       "FastContext",
       "FastContextConfig",
       "FastContextResult",
@@ -788,6 +789,7 @@
       "PLANNING_PRESETS",
       "PRAISON_COLORS",
       "Parallel",
+      "ParamSchema",
       "ParityAgentOSProtocol",
       "ParityAgents",
       "ParityApprovalCallback",
@@ -904,6 +906,7 @@
       "SandboxResult",
       "SandboxStatus",
       "SandboxStatusInfo",
+      "SchemarsParamSchema",
       "ScopeRequiredError",
       "SearchResult",
       "SearchResultItem",
@@ -1192,7 +1195,8 @@
       "validate_config",
       "validate_keys",
       "validate_tool_name",
-      "when"
+      "when",
+      "with_description"
     ],
     "modules": {
       "agent": [
@@ -1954,14 +1958,18 @@
       ],
       "macro_support": [
         "DisplayError",
+        "FallbackParamSchema",
         "Output",
+        "ParamSchema",
         "PlainValue",
+        "SchemarsParamSchema",
         "SerializedError",
         "TypedError",
         "arguments",
         "object_schema",
         "optional",
-        "required"
+        "required",
+        "with_description"
       ],
       "mcp": [],
       "memory": [
@@ -2033,7 +2041,8 @@
     },
     "cargoFeatures": [
       "default",
-      "parity"
+      "parity",
+      "schemars"
     ]
   },
   "gapMatrix": {

@@ -80,6 +80,9 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 # Derive macros. Exactly this version: they call `tools::macro_support`.
 praisonai-derive = { path = "../praisonai-derive", version = "=0.7.0" }
 
+# Optional JSON Schema generation from Rust types
+schemars = { version = "1", optional = true }
+
 [dev-dependencies]
 # The examples and the test for tools that return `anyhow::Result`
 anyhow = { workspace = true }
@@ -89,6 +92,7 @@ tracing-subscriber = { workspace = true }
 [features]
 default = []
 parity = []
+schemars = ["dep:schemars"]
 
 [[example]]
 name = "basic_agent"

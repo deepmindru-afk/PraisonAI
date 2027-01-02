@@ -64,6 +64,8 @@ pub(crate) use route::{provider_of, takes_temperature};
 pub(crate) use reply::{invalid, parse_reply};
 pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
+#[cfg(feature = "schemars")]
+pub(crate) use strict::normalize_schema;
 
 /// Message role in a conversation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

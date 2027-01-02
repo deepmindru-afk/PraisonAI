@@ -41,6 +41,30 @@ impl OutputSchema {
         }
     }
 
+    /// Derive a normalized [`OutputSchema`] from a Rust type implementing
+    /// [`schemars::JsonSchema`].
+    ///
+    /// Local `$ref` definitions are inlined (failing cleanly on cyclic schemas),
+    /// top-level `$schema`, `$defs`, `definitions`, and `title` are stripped,
+    /// and object schemas are normalized for strict structured outputs across
+    /// OpenAI, Anthropic, and Gemini.
+    #[cfg(feature = "schemars")]
+    pub fn from_type<T: schemars::JsonSchema>(name: impl Into<String>) -> Result<Self> {
+        let raw = schemars::schema_for!(T).to_value();
+        let normalized = super::strict::normalize_schema(&raw, true)?;
+        let output = Self::new(name, normalized);
+        output.check()?;
+        Ok(output)
+    }
+
+    /// Derive a normalized [`OutputSchema`] from `T`, using a sanitized version
+    /// of `T::schema_name()` as the schema name.
+    #[cfg(feature = "schemars")]
+    pub fn for_type<T: schemars::JsonSchema>() -> Result<Self> {
+        let name = sanitize_schema_name(T::schema_name().as_ref());
+        Self::from_type::<T>(name)
+    }
+
     /// Fail if answers cannot be checked against this, or no model API would
     /// take the name.
     pub(crate) fn check(&self) -> Result<()> {
@@ -110,6 +134,28 @@ pub(crate) fn without_fence(answer: String) -> String {
         is_whole.then(|| inner.trim().to_string())
     };
     inner().unwrap_or(answer)
+}
+
+/// Turn a type/schema name into a valid 1..=64 ASCII schema identifier.
+#[cfg(feature = "schemars")]
+fn sanitize_schema_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for c in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "output".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]

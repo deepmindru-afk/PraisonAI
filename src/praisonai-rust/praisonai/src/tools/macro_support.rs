@@ -25,6 +25,66 @@ pub fn object_schema<const N: usize>(properties: [(&str, Value); N], required: &
     serde_json::json!({"type": "object", "properties": properties, "required": required})
 }
 
+/// Attach a parameter doc comment as `"description"` on a JSON Schema object.
+pub fn with_description(mut schema: Value, description: &str) -> Value {
+    if let Some(map) = schema.as_object_mut() {
+        map.insert(
+            "description".to_string(),
+            Value::String(description.to_string()),
+        );
+    }
+    schema
+}
+
+/// Autoref-specialized schema probe for custom `#[tool]` parameter types.
+///
+/// With `feature = "schemars"`, types implementing `schemars::JsonSchema` match
+/// [`SchemarsParamSchema`] on `&ParamSchema<T>`. Types without `JsonSchema` (or
+/// builds without `feature = "schemars"`) fall back to [`FallbackParamSchema`]
+/// on `ParamSchema<T>`, returning `{}`.
+pub struct ParamSchema<T: ?Sized>(std::marker::PhantomData<fn() -> T>);
+
+impl<T: ?Sized> ParamSchema<T> {
+    /// Create a zero-sized probe for `T`.
+    pub fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<T: ?Sized> Default for ParamSchema<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// High-priority probe used when `feature = "schemars"` is enabled and
+/// `T: schemars::JsonSchema`.
+pub trait SchemarsParamSchema {
+    /// Generate the JSON Schema for the probed parameter type.
+    fn param_schema(&self) -> Value;
+}
+
+#[cfg(feature = "schemars")]
+impl<T: schemars::JsonSchema> SchemarsParamSchema for &ParamSchema<T> {
+    fn param_schema(&self) -> Value {
+        let raw = schemars::schema_for!(T).to_value();
+        crate::llm::normalize_schema(&raw, false).unwrap_or_else(|_| serde_json::json!({}))
+    }
+}
+
+/// Fallback probe for types without `JsonSchema` or builds without
+/// `feature = "schemars"`.
+pub trait FallbackParamSchema {
+    /// Return an unconstrained JSON Schema (`{}`).
+    fn param_schema(&self) -> Value;
+}
+
+impl<T: ?Sized> FallbackParamSchema for ParamSchema<T> {
+    fn param_schema(&self) -> Value {
+        serde_json::json!({})
+    }
+}
+
 /// The arguments of a call as an object. `null` counts as "no arguments".
 pub fn arguments(args: Value) -> Result<Map<String, Value>> {
     match args {

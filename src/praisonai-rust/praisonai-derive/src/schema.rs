@@ -5,46 +5,40 @@ use quote::quote;
 use syn::spanned::Spanned;
 use syn::{Error, GenericArgument, PathArguments, Result, Type};
 
-/// The keywords of a schema object, with their values as `json!` tokens.
-pub(crate) type Schema = Vec<(&'static str, TokenStream)>;
-
-/// Render a schema as `json!` tokens.
-pub(crate) fn render(schema: &Schema) -> TokenStream {
-    let keys = schema.iter().map(|(key, _)| key);
-    let values = schema.iter().map(|(_, value)| value);
-    quote!({ #(#keys: #values),* })
-}
-
-/// JSON Schema for a Rust type.
+/// JSON Schema expression for a Rust type, evaluating to `serde_json::Value`.
 ///
-/// A macro sees names, not definitions, so a user type gets the empty schema
-/// (any value): it may be a struct, an enum or a newtype, and claiming
-/// `object` would make models send the wrong thing for the last two.
-pub(crate) fn schema(ty: &Type) -> Schema {
-    let of = |name: &str| vec![("type", quote!(#name))];
+/// Built-in primitive and collection types are mapped directly to JSON Schema.
+/// User-defined types delegate to `macro_support::ParamSchema<T>`, which
+/// generates a full schema when `praisonai`'s opt-in `schemars` feature is
+/// enabled and `T: schemars::JsonSchema`, or falls back to `{}` otherwise.
+pub(crate) fn schema_expr(ty: &Type, support: &TokenStream) -> TokenStream {
+    let of = |name: &str| quote!(#support::serde_json::json!({ "type": #name }));
     match ty {
-        Type::Group(t) => schema(&t.elem),
-        Type::Paren(t) => schema(&t.elem),
-        Type::Slice(t) => array(&t.elem),
+        Type::Group(t) => schema_expr(&t.elem, support),
+        Type::Paren(t) => schema_expr(&t.elem, support),
+        Type::Slice(t) => array_expr(&t.elem, support),
         Type::Array(t) => {
             let len = &t.len;
-            let mut fields = array(&t.elem);
-            fields.push(("minItems", quote!((#len))));
-            fields.push(("maxItems", quote!((#len))));
-            fields
+            let items = schema_expr(&t.elem, support);
+            quote!(#support::serde_json::json!({
+                "type": "array",
+                "items": (#items),
+                "minItems": (#len),
+                "maxItems": (#len),
+            }))
         }
         Type::Tuple(t) if !t.elems.is_empty() => {
             let len = t.elems.len();
-            vec![
-                ("type", quote!("array")),
-                ("items", quote!({})),
-                ("minItems", quote!(#len)),
-                ("maxItems", quote!(#len)),
-            ]
+            quote!(#support::serde_json::json!({
+                "type": "array",
+                "items": {},
+                "minItems": #len,
+                "maxItems": #len,
+            }))
         }
         Type::Path(_) => {
             let Some((name, args)) = last_segment(ty) else {
-                return Vec::new();
+                return fallback_expr(ty, support);
             };
             match (name.as_str(), args.as_slice()) {
                 ("String" | "str" | "char" | "PathBuf", _) => of("string"),
@@ -52,32 +46,48 @@ pub(crate) fn schema(ty: &Type) -> Schema {
                 ("f32" | "f64", _) => of("number"),
                 ("i8" | "i16" | "i32" | "i64" | "i128" | "isize", _) => of("integer"),
                 ("u8" | "u16" | "u32" | "u64" | "u128" | "usize", _) => {
-                    let mut fields = of("integer");
-                    fields.push(("minimum", quote!(0)));
-                    fields
+                    quote!(#support::serde_json::json!({ "type": "integer", "minimum": 0 }))
                 }
-                ("Vec" | "VecDeque" | "HashSet" | "BTreeSet", [item, ..]) => array(item),
+                ("Vec" | "VecDeque" | "HashSet" | "BTreeSet", [item, ..]) => {
+                    array_expr(item, support)
+                }
                 ("HashMap" | "BTreeMap", [_, value, ..]) => {
-                    let value = render(&schema(value));
-                    vec![("type", quote!("object")), ("additionalProperties", value)]
+                    let value = schema_expr(value, support);
+                    quote!(#support::serde_json::json!({
+                        "type": "object",
+                        "additionalProperties": (#value),
+                    }))
                 }
                 // serde_json's object type.
                 ("Map", _) => of("object"),
-                ("Box", [inner]) => schema(inner),
+                ("Box", [inner]) => schema_expr(inner, support),
                 ("Option", [inner]) => {
-                    let inner = render(&schema(inner));
-                    vec![("anyOf", quote!([#inner, { "type": "null" }]))]
+                    let inner = schema_expr(inner, support);
+                    quote!(#support::serde_json::json!({
+                        "anyOf": [(#inner), { "type": "null" }],
+                    }))
                 }
-                _ => Vec::new(),
+                _ => fallback_expr(ty, support),
             }
         }
-        _ => Vec::new(),
+        _ => quote!(#support::serde_json::json!({})),
     }
 }
 
-fn array(item: &Type) -> Schema {
-    let items = render(&schema(item));
-    vec![("type", quote!("array")), ("items", items)]
+fn array_expr(item: &Type, support: &TokenStream) -> TokenStream {
+    let items = schema_expr(item, support);
+    quote!(#support::serde_json::json!({
+        "type": "array",
+        "items": (#items),
+    }))
+}
+
+fn fallback_expr(ty: &Type, support: &TokenStream) -> TokenStream {
+    quote!({
+        #[allow(unused_imports)]
+        use #support::{FallbackParamSchema as _, SchemarsParamSchema as _};
+        (&&#support::ParamSchema::<#ty>::new()).param_schema()
+    })
 }
 
 /// The final name of a path type and its type arguments: `a::b::Vec<T>` gives
@@ -108,8 +118,9 @@ pub(crate) struct Lowered {
     pub decode: TokenStream,
     /// Turns the decoded variable into what the function takes.
     pub pass: Pass,
-    /// Schema of the argument, without the `Option`.
-    pub schema: Schema,
+    /// Schema expression of the argument, without the `Option`, evaluating to
+    /// `serde_json::Value`.
+    pub schema: TokenStream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,11 +136,11 @@ pub(crate) enum Pass {
 }
 
 /// Work out how to decode an argument of this type.
-pub(crate) fn lower(ty: &Type) -> Result<Lowered> {
+pub(crate) fn lower(ty: &Type, support: &TokenStream) -> Result<Lowered> {
     let ty = peel(ty);
     if let Some((name, args)) = last_segment(ty) {
         if let ("Option", [inner]) = (name.as_str(), args.as_slice()) {
-            let (decode, schema, borrowed) = owned(peel(inner))?;
+            let (decode, schema, borrowed) = owned(peel(inner), support)?;
             return Ok(Lowered {
                 optional: true,
                 decode,
@@ -142,7 +153,7 @@ pub(crate) fn lower(ty: &Type) -> Result<Lowered> {
             });
         }
     }
-    let (decode, schema, borrowed) = owned(ty)?;
+    let (decode, schema, borrowed) = owned(ty, support)?;
     Ok(Lowered {
         optional: false,
         decode,
@@ -162,11 +173,11 @@ enum Borrowed {
     Sized,
 }
 
-/// The owned type behind `ty`, its schema, and whether it was behind a `&`.
-fn owned(ty: &Type) -> Result<(TokenStream, Schema, Option<Borrowed>)> {
+/// The owned type behind `ty`, its schema expression, and whether it was behind a `&`.
+fn owned(ty: &Type, support: &TokenStream) -> Result<(TokenStream, TokenStream, Option<Borrowed>)> {
     let Type::Reference(reference) = ty else {
         reject_unsupported(ty)?;
-        return Ok((quote!(#ty), schema(ty), None));
+        return Ok((quote!(#ty), schema_expr(ty, support), None));
     };
     if reference.mutability.is_some() {
         return Err(Error::new_spanned(
@@ -187,7 +198,7 @@ fn owned(ty: &Type) -> Result<(TokenStream, Schema, Option<Borrowed>)> {
         }
         _ => (quote!(#target), Borrowed::Sized),
     };
-    Ok((decode, schema(target), Some(borrowed)))
+    Ok((decode, schema_expr(target, support), Some(borrowed)))
 }
 
 fn reject_unsupported(ty: &Type) -> Result<()> {
