@@ -87,7 +87,7 @@ from ..utils.turn_limit import (
 )
 from .tool_execution import (
     MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
-    _offered_first, _permission_rules, _server_name_check,
+    _offered_first, _permission_rules, _server_name_check, _shared_middleware_manager,
 )
 from .interrupt import protect_turn
 from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
@@ -1129,11 +1129,7 @@ class ChatMixin:
     def _before_llm_outcome(self, before_llm_input, results):
         messages = before_llm_input.messages
         if self._hook_runner.is_blocked(results):
-            reason = next(
-                (getattr(r.output, "reason", None) for r in results
-                 if r.output and getattr(r.output, "is_denied", lambda: False)()),
-                None,
-            ) or "Blocked by hook"
+            reason = self._hook_runner.get_blocking_reason(results) or "Blocked by hook"
             logger.warning(f"Agent {self.name} LLM request blocked by BEFORE_LLM hook: {reason}")
             return messages, reason
         # Adopt any in-place/message rewrite the sequential hooks produced.
@@ -2690,6 +2686,18 @@ class ChatMixin:
             tool_definitions=copy.deepcopy(formatted_tools),
         )
 
+    def _tool_definitions_outcome(self, data, results):
+        """The definitions to send after the hook: none when it blocked them."""
+        # Fail closed on a blocking hook/plugin: a POLICY/GUARDRAIL that denies
+        # the advertised tool surface must actually withhold it, not just
+        # rewrite it, so the model is never offered a tool a guardrail refused.
+        if self._hook_runner.is_blocked(results):
+            reason = self._hook_runner.get_blocking_reason(results) or "Blocked by hook"
+            logger.warning(f"[before-tool-definitions] tool definitions blocked by hook: {reason}")
+            return []
+        # Adopt mutations, mirroring how BEFORE_LLM adopts its payload.
+        return data.tool_definitions
+
     def _apply_before_tool_definitions_hook(self, formatted_tools):
         """Fire the BEFORE_TOOL_DEFINITIONS hook so hooks/plugins can inspect or
         rewrite the advertised tool definitions before they reach the LLM.
@@ -2707,22 +2715,7 @@ class ChatMixin:
         try:
             _inp = self._build_before_tool_definitions_input(formatted_tools)
             _results = self._hook_runner.execute_sync(_he.BEFORE_TOOL_DEFINITIONS, _inp)
-            # Fail closed on a blocking hook/plugin: a POLICY/GUARDRAIL that
-            # denies the advertised tool surface must actually withhold it,
-            # not just rewrite it. Dropping every definition keeps the model
-            # from being offered a tool a guardrail refused.
-            if self._hook_runner.is_blocked(_results):
-                _reason = next(
-                    (getattr(r.output, "reason", None) for r in _results
-                     if r.output and getattr(r.output, "is_denied", lambda: False)()),
-                    None,
-                ) or "Blocked by hook"
-                logger.warning(
-                    f"[before-tool-definitions] tool definitions blocked by hook: {_reason}"
-                )
-                return []
-            # Adopt mutations, mirroring how BEFORE_LLM adopts its payload.
-            return _inp.tool_definitions
+            return self._tool_definitions_outcome(_inp, _results)
         except Exception as _e:
             logger.debug(f"[before-tool-definitions] hook skipped: {_e}")
             return formatted_tools
@@ -2741,18 +2734,7 @@ class ChatMixin:
         try:
             _inp = self._build_before_tool_definitions_input(formatted_tools)
             _results = await self._hook_runner.execute(_he.BEFORE_TOOL_DEFINITIONS, _inp)
-            # Fail closed on a blocking hook/plugin (see sync variant).
-            if self._hook_runner.is_blocked(_results):
-                _reason = next(
-                    (getattr(r.output, "reason", None) for r in _results
-                     if r.output and getattr(r.output, "is_denied", lambda: False)()),
-                    None,
-                ) or "Blocked by hook"
-                logger.warning(
-                    f"[before-tool-definitions] tool definitions blocked by hook: {_reason}"
-                )
-                return []
-            return _inp.tool_definitions
+            return self._tool_definitions_outcome(_inp, _results)
         except Exception as _e:
             logger.debug(f"[before-tool-definitions] async hook skipped: {_e}")
             return formatted_tools
@@ -3670,26 +3652,13 @@ class ChatMixin:
         _he = _HookEvent or _get_hook_event()
         if not self._hook_runner.registry.has_hooks(_he.BEFORE_LLM):
             return None
-        from ..hooks import BeforeLLMInput
-        return BeforeLLMInput(
-            session_id=getattr(self, '_session_id', 'default'),
-            cwd=os.getcwd(),
-            event_name=_he.BEFORE_LLM,
-            timestamp=str(time.time()),
-            agent_name=self.name,
-            messages=self._custom_llm_hook_messages(llm_kwargs),
-            model=self.llm if isinstance(self.llm, str) else str(self.llm),
-            temperature=llm_kwargs.get('temperature'),
-        )
+        return self._before_llm_input(
+            self._custom_llm_hook_messages(llm_kwargs), llm_kwargs.get('temperature'), None)
 
     def _adopt_custom_llm_before(self, llm_kwargs, before, results):
         """Apply BEFORE_LLM ``results`` like ``_chat_completion``: return ``(llm_kwargs, block_message)``."""
         if self._hook_runner.is_blocked(results):
-            reason = next(
-                (getattr(r.output, "reason", None) for r in results
-                 if r.output and getattr(r.output, "is_denied", lambda: False)()),
-                None,
-            ) or "Blocked by hook"
+            reason = self._hook_runner.get_blocking_reason(results) or "Blocked by hook"
             logger.warning(f"Agent {self.name} LLM request blocked by BEFORE_LLM hook: {reason}")
             return llm_kwargs, f"[LLM request blocked by hook: {reason}]"
         messages = list(before.messages or [])
@@ -3713,21 +3682,9 @@ class ChatMixin:
         _he = _HookEvent or _get_hook_event()
         if not self._hook_runner.registry.has_hooks(_he.AFTER_LLM):
             return None
-        from ..hooks import AfterLLMInput
-        return AfterLLMInput(
-            session_id=getattr(self, '_session_id', 'default'),
-            cwd=os.getcwd(),
-            event_name=_he.AFTER_LLM,
-            timestamp=str(time.time()),
-            agent_name=self.name,
-            messages=self._custom_llm_hook_messages(llm_kwargs),
-            response=str(response),
-            model=self.llm if isinstance(self.llm, str) else str(self.llm),
-            tokens_used=sum(p + c for p, c in tally),
-            prompt_tokens=sum(p for p, _ in tally),
-            completion_tokens=sum(c for _, c in tally),
-            latency_ms=(time.time() - start_time) * 1000,
-        )
+        return self._after_llm_input(
+            self._custom_llm_hook_messages(llm_kwargs), response, start_time,
+            sum(p for p, _ in tally), sum(c for _, c in tally), None, None)
 
     def _custom_llm_get_response(self, llm_kwargs):
         """Call the custom LLM, firing BEFORE_LLM / AFTER_LLM like ``_chat_completion``."""
@@ -10204,19 +10161,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         ``None`` when no model hooks are present, preserving the zero-overhead
         fast path.
         """
-        hooks = getattr(self, '_hooks', None)
         shared = self._registry_model_hooks()
         if shared:  # last, so that they see what this agent's own hooks add
             from ..hooks import MiddlewareManager
-            return MiddlewareManager([*(hooks or []), *shared])
-        if not hooks:
-            return None
-        manager = getattr(self, '_middleware_manager', None)
-        if manager is None:
-            from ..hooks import MiddlewareManager
-            manager = MiddlewareManager(hooks)
-            self._middleware_manager = manager
-        return manager if manager.has_model_hooks else None
+            return MiddlewareManager([*(getattr(self, '_hooks', None) or []), *shared])
+        manager = _shared_middleware_manager(self)
+        return manager if manager is not None and manager.has_model_hooks else None
 
     def _registry_model_hooks(self):
         """The ``every_request`` twins of registered BEFORE_LLM hooks, e.g. ``enable_pii_redaction()``.

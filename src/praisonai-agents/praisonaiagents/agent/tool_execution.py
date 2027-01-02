@@ -320,6 +320,18 @@ def _offered_first(tools, name):
     return sorted(tools, key=lambda tool: ToolExecutionMixin._get_tool_display_name(tool) != name)
 
 
+def _shared_middleware_manager(agent):
+    """The ``MiddlewareManager`` of ``Agent(hooks=[...])``, built on first use, or ``None`` without hooks."""
+    hooks = getattr(agent, '_hooks', None)
+    if not hooks:
+        return None
+    manager = getattr(agent, '_middleware_manager', None)
+    if manager is None:
+        from ..hooks import MiddlewareManager
+        manager = agent._middleware_manager = MiddlewareManager(hooks)
+    return manager
+
+
 def _permission_rules(agent):
     """The agent's ``PermissionManager``, or the view of it in :func:`_server_name_check`."""
     view = _server_name_rules.get()
@@ -2201,15 +2213,8 @@ class ToolExecutionMixin:
         ``Agent(hooks=[...])``) on first use. Returns ``None`` when there are no
         hooks or no tool-level hooks, preserving the zero-overhead fast path.
         """
-        hooks = getattr(self, '_hooks', None)
-        if not hooks:
-            return None
-        manager = getattr(self, '_middleware_manager', None)
-        if manager is None:
-            from ..hooks import MiddlewareManager
-            manager = MiddlewareManager(hooks)
-            self._middleware_manager = manager
-        return manager if manager.has_tool_hooks else None
+        manager = _shared_middleware_manager(self)
+        return manager if manager is not None and manager.has_tool_hooks else None
 
     def _get_tool_executor_lock(self):
         """Return the per-instance lock, including for standalone mixin users."""
