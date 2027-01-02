@@ -444,6 +444,116 @@ def test_a_delivery_and_the_background_drain_never_send_the_same_row():
     assert sorted(bot.sent) == sorted(("1", str(n)) for n in range(20))
 
 
+@pytest.mark.parametrize("run_key", ["j:1", None])
+async def test_broadcast_survives_a_crash_between_home_chats(tmp_path, monkeypatch, run_key):
+    monkeypatch.chdir(tmp_path)
+    homes = {"telegram": "10", "slack": "C1", "discord": "20"}
+    bots = {name: _Bot(name) for name in homes}
+    config = {"channels": {name: {"home_channel": chat} for name, chat in homes.items()}}
+    target = DeliveryTarget(deliver="all", session_id="cron_j")
+
+    async def cut_off(channel_id, text, thread_id=None):
+        raise asyncio.CancelledError
+
+    bots["slack"].send_message = cut_off
+    gateway = _gateway(**bots)
+    gateway._loaded_config = config
+    with pytest.raises(asyncio.CancelledError):
+        await gateway._deliver_scheduled_result(target, "report", "external", run_key)
+
+    assert {row.target: row.status for row in _rows()} == {
+        "telegram:10": "sent", "slack:C1": "sending", "discord:20": "pending",
+    }
+    assert not gateway._outbox_own_keys
+    bots["slack"] = _Bot("slack")
+    history = _session_of(bots["discord"])
+    restarted = _gateway(**bots)
+    restarted._loaded_config = config
+    await restarted._drain_scheduled_outbox()
+    assert bots["telegram"].sent == [("10", "report")]
+    assert len(bots["slack"].sent) == 1
+    assert "may be a duplicate" in bots["slack"].sent[0][1]
+    assert bots["discord"].sent == [("20", "report")]
+    assert history("20") == [("user", "[cron] report")]
+    assert await restarted._deliver_scheduled_result(target, "report", "external", run_key)
+    assert all(len(bot.sent) == 1 for bot in bots.values())
+
+
+async def test_broadcast_retries_only_the_failed_chat(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    telegram, slack = _Bot("telegram", fail_times=1), _Bot("slack")
+    gateway = _gateway(telegram=telegram, slack=slack)
+    gateway._loaded_config = {"channels": {
+        "telegram": {"home_channel": "10"}, "slack": {"home_channel": "C1"},
+    }}
+    target = DeliveryTarget(deliver="all", continuable=False)
+    assert await gateway._deliver_scheduled_result(target, "first", run_key="j:1")
+    assert {row.idempotency_key: row.status for row in _rows()} == {
+        "sched:j:1:telegram:10": "failed", "sched:j:1:slack:C1": "sent",
+    }
+    assert await gateway._deliver_scheduled_result(target, "regenerated", run_key="j:1")
+    assert telegram.sent == [("10", "first")]
+    assert slack.sent == [("C1", "first")]
+    assert await gateway._deliver_scheduled_result(target, "first", run_key="j:2")
+    assert len(telegram.sent) == len(slack.sent) == 2
+
+
+@pytest.mark.parametrize("add_home", [False, True], ids=["replay", "mixed"])
+async def test_broadcast_replay_keeps_receipts_over_capacity(tmp_path, monkeypatch, add_home):
+    monkeypatch.chdir(tmp_path)
+    telegram, slack = _Bot("telegram"), _Bot("slack")
+    gateway = _gateway(telegram=telegram, slack=slack)
+    channels = {"telegram": {"home_channel": "10"}, "slack": {"home_channel": "C1"}}
+    gateway._loaded_config = {"channels": channels}
+    queue = gateway.scheduled_outbox
+    queue.max_size = 2
+    await queue.enqueue("backlog", "discord:99", {"text": "waiting"})
+    await queue.enqueue("backlog-2", "discord:98", {"text": "waiting"})
+    target = DeliveryTarget(deliver="all", continuable=False)
+    assert await gateway._deliver_scheduled_result(target, "first", run_key="j:1")
+
+    if add_home:
+        gateway._channel_bots["discord"] = _Bot("discord")
+        channels["discord"] = {"home_channel": "20"}
+    for _ in range(2):
+        assert await gateway._deliver_scheduled_result(target, "replay", run_key="j:1")
+        assert queue.status_for("sched:j:1:telegram:10") == "sent"
+        assert queue.status_for("sched:j:1:slack:C1") == "sent"
+    assert telegram.sent == [("10", "first")]
+    assert slack.sent == [("C1", "first")]
+    if add_home:
+        assert gateway._channel_bots["discord"].sent == [("20", "replay")]
+    assert queue.status_for("backlog") == "pending"
+
+
+async def test_batch_overflow_evicts_only_unrelated_terminal_rows(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    queue = OutboundQueue(_handoff.outbox_path(), max_size=2)
+    entries = {
+        key: await queue.enqueue(key, "telegram:10", {})
+        for key in ("sent", "dead", "other-sent", "other-dead")
+    }
+    for key in ("sent", "other-sent"):
+        await queue.mark_sent(entries[key])
+    for key in ("dead", "other-dead"):
+        await queue.mark_failed(entries[key], "gone", permanent=True)
+    queue._sync_enqueue_many([("sent", "telegram:10", {}), ("dead", "telegram:10", {})])
+    assert {row.idempotency_key: row.status for row in _rows()} == {
+        "sent": "sent", "dead": "permanent_failure",
+    }
+
+
+def test_broadcast_enqueue_rolls_back_the_whole_batch(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    queue = OutboundQueue(_handoff.outbox_path())
+    with pytest.raises(TypeError):
+        queue._sync_enqueue_many([
+            ("first", "telegram:10", {"text": "report"}),
+            ("second", "slack:C1", {"text": object()}),
+        ])
+    assert _rows() == []
+
+
 @pytest.mark.parametrize("text", ["report", "report " * 40], ids=["short", "split"])
 def test_a_send_cut_off_by_a_crash_says_it_may_be_a_duplicate(text):
     async def cut_off(self, channel_id, text, thread_id=None):

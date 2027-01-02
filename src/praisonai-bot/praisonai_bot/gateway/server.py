@@ -10740,6 +10740,51 @@ class WebSocketGateway:
         found.thread_id = found.thread_id or None
         return found if found.channel_id else None
 
+    def _scheduled_destination(
+        self, delivery: Any, text: str, run_key: Optional[str],
+    ) -> Tuple[Any, str, str]:
+        """Use the same chat, threaded route and dedup key for a single send and a broadcast."""
+        from praisonai_bot.bots.delivery import _read_channel_id
+
+        channel = self._delivery_channel(delivery)
+        chat = _read_channel_id(self._resolve_channel_bot(channel), delivery.channel_id)
+        if chat != delivery.channel_id:
+            delivery = copy.copy(delivery)
+            delivery.channel_id = chat
+        thread = getattr(delivery, "thread_id", None)
+        route = f"{channel}:{chat}" if thread is None else f"{channel}:{chat}:{thread}"
+        session = getattr(delivery, "session_id", None)
+        idem = f"sched:{run_key}" if run_key else (
+            f"sched:{channel}:{chat}:{session or ''}:{_delivery_text_digest(text)}"
+        )
+        return delivery, route, idem
+
+    async def _queue_scheduled_broadcast(
+        self, homes: List[Any], text: str, authored_by: str, run_key: Optional[str],
+    ) -> Optional[bool]:
+        """Park every home before sending the first. None leaves delivery to the single-send path."""
+        from praisonai_bot.scheduler._handoff import _payload, run_key_for
+
+        router = self.delivery_router
+        outbox = self.scheduled_outbox if router is not None else None
+        if outbox is None:
+            return None
+        rows = []
+        for home in homes:
+            target, route, idem = self._scheduled_destination(home, text, run_key_for(run_key, home))
+            rows.append((idem, route, _payload(idem, target, text, authored_by)))
+        keys = {key for key, _, _ in rows}
+        self._outbox_own_keys.update(keys)
+        try:
+            try:
+                await asyncio.to_thread(outbox._sync_enqueue_many, rows)
+            except Exception as exc:
+                logger.warning("Could not queue broadcast together, trying individual sends: %s", exc)
+                return None
+            return await self._drain_own_rows(outbox, router, keys)
+        finally:
+            self._outbox_own_keys.difference_update(keys)
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
         run_key: Optional[str] = None,
@@ -10760,7 +10805,6 @@ class WebSocketGateway:
                 once, whatever its text. Without it, equal text counts as a repeat.
         """
         from praisonai_bot.bots._provenance import delivery_sender
-        from praisonai_bot.bots.delivery import _read_channel_id
         from praisonai_bot.scheduler._handoff import conversation, run_key_for
 
         if not getattr(delivery, "channel_id", ""):
@@ -10770,6 +10814,10 @@ class WebSocketGateway:
                          if (home := self._home_target(delivery, name)) is not None]
                 if not homes:
                     logger.warning("deliver='all' found no channel with a home chat, skipping")
+                if len(homes) > 1:
+                    delivered = await self._queue_scheduled_broadcast(homes, text, authored_by, run_key)
+                    if delivered is not None:
+                        return delivered
                 sent = [
                     await self._deliver_scheduled_result(
                         home, text, authored_by, run_key_for(run_key, home),
@@ -10791,32 +10839,11 @@ class WebSocketGateway:
             )
             return False
 
-        # The reply session below is looked up under today's form of the id.
-        read_id = _read_channel_id(self._resolve_channel_bot(channel), channel_id)
-        if read_id != channel_id:
-            delivery = copy.copy(delivery)
-            delivery.channel_id = channel_id = read_id
+        delivery, route, idem = self._scheduled_destination(delivery, text, run_key)
+        channel_id = delivery.channel_id
 
         router = self.delivery_router
         if router is not None:
-            # Route through the resilient router (issue #2624): token-bucket
-            # throttle + LRU idempotency dedup + dead-target skip/self-heal.
-            # ``session_id`` (``cron_<job.id>`` for scheduled runs) is folded
-            # into the idempotency key so a crash-and-resume that re-fires the
-            # same job run to the same target is deduplicated in-process.
-            idem = f"sched:{run_key}" if run_key else (
-                f"sched:{channel}:{channel_id}:{session_id or ''}:"
-                f"{_delivery_text_digest(text)}"
-            )
-            # The router now preserves the thread segment end-to-end, so a
-            # threaded delivery routes through the SHARED router directly (its
-            # bounded LRU owns dedup, its token bucket throttles, its dead-target
-            # registry suppresses/self-heals) — no thread-binding workaround.
-            if thread_id is None:
-                route = f"{channel}:{channel_id}"
-            else:
-                route = f"{channel}:{channel_id}:{thread_id}"
-
             # Issue #3231: durable dedup. The router's LRU is per-process and
             # empty after a restart, so a crash-and-refire re-posts the result.
             # Enqueue into the durable outbox first: its UNIQUE idempotency key
@@ -10993,27 +11020,17 @@ class WebSocketGateway:
                 self._seed_from_row(payload)
             return delivered
 
+        return await self._drain_own_rows(outbox, router, {idem})
+
+    async def _drain_own_rows(self, outbox: Any, router: Any, keys: Set[str]) -> bool:
+        """A broadcast, like a single delivery, succeeds if any of its own rows reached sent."""
         try:
             if not self._scheduler_ticks():  # nobody else sends the backlog
                 await self._drain_scheduled_outbox()
-            await self._drain_outbox(outbox, router, lambda row: row.idempotency_key == idem)
+            await self._drain_outbox(outbox, router, lambda row: row.idempotency_key in keys)
         except Exception as e:  # pragma: no cover - defensive
-            logger.debug(
-                "Outbox drain failed for %s, falling back to router: %s",
-                route, e,
-            )
-            # The drain may have failed before reaching our row. Only report
-            # success if the durable ledger confirms our own key already reached
-            # the terminal ``sent`` state; otherwise the row stays non-terminal
-            # and is re-delivered at-least-once on the next drain — do not
-            # blind-re-send here, which would duplicate that pending row.
-            return outbox.status_for(idem) == "sent"
-        # Report the result of *this* delivery from the durable ledger, scoped to
-        # our own key — never the aggregate drain count, which conflates
-        # unrelated rows in the shared queue. ``"sent"`` covers both a fresh send
-        # and a re-fired job whose original already landed (suppressed duplicate,
-        # issue #3231); any other status is a genuine miss for this key.
-        return outbox.status_for(idem) == "sent"
+            logger.debug("Outbox drain failed, leaving unconfirmed rows for retry: %s", e)
+        return any(outbox.status_for(key) == "sent" for key in keys)
 
     def _seed_from_row(self, payload: Dict[str, Any]) -> None:
         """Let the user reply to a result that was just sent from the outbox.

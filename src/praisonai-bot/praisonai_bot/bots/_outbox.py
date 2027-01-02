@@ -301,6 +301,20 @@ class OutboundQueue:
         )
         return key
 
+    def _sync_enqueue_many(self, rows: List[Tuple[str, str, Dict[str, Any]]]) -> None:
+        """Publish a fan-out in one transaction, leaving prior attempts untouched."""
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._evict_expired_locked(conn)
+            conn.executemany("""
+                INSERT INTO outbound_queue(ts, idempotency_key, target, payload, lane_key)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO NOTHING
+            """, (
+                (time.time(), key, target, json.dumps(payload), target)
+                for key, target, payload in rows
+            ))
+            self._evict_overflow_locked(conn, tuple(key for key, _, _ in rows))
+
     async def _enqueue_for_send(
         self,
         idempotency_key: str,
@@ -835,36 +849,40 @@ class OutboundQueue:
         """, (cutoff,))
         return int(cur.rowcount or 0)
     
-    def _evict_overflow_locked(self, conn: sqlite3.Connection) -> int:
-        """Remove oldest entries if over max_size."""
+    def _evict_overflow_locked(
+        self, conn: sqlite3.Connection, protected: Tuple[str, ...] = (),
+    ) -> int:
+        """Evict old terminal entries without losing receipts for the current batch."""
         n = conn.execute("SELECT COUNT(*) FROM outbound_queue").fetchone()[0]
         if n <= self.max_size:
             return 0
         
         excess = n - self.max_size
+        placeholders = ",".join("?" * len(protected))
+        exclude = f"AND idempotency_key NOT IN ({placeholders})" if protected else ""
         
         # First try to delete old sent entries
-        sent_cur = conn.execute("""
+        sent_cur = conn.execute(f"""
             DELETE FROM outbound_queue WHERE id IN (
                 SELECT id FROM outbound_queue 
-                WHERE status = 'sent'
+                WHERE status = 'sent' {exclude}
                 ORDER BY sent_at ASC 
                 LIMIT ?
             )
-        """, (excess,))
+        """, (*protected, excess))
         deleted = int(sent_cur.rowcount or 0)
         
         # If still have excess, delete permanent failures
         remaining = excess - deleted
         if remaining > 0:
-            perm_cur = conn.execute("""
+            perm_cur = conn.execute(f"""
                 DELETE FROM outbound_queue WHERE id IN (
                     SELECT id FROM outbound_queue 
-                    WHERE status = 'permanent_failure'
+                    WHERE status = 'permanent_failure' {exclude}
                     ORDER BY ts ASC 
                     LIMIT ?
                 )
-            """, (remaining,))
+            """, (*protected, remaining))
             deleted += int(perm_cur.rowcount or 0)
         
         return deleted
