@@ -209,7 +209,8 @@ Unified client CLI for interacting with PraisonAI endpoints.
         """Print error message."""
         try:
             from rich import print as rprint
-            rprint(f"[red]Error: {message}[/red]")
+            from rich.markup import escape
+            rprint(f"[red]Error: {escape(str(message))}[/red]")
         except ImportError:
             print(f"Error: {message}", file=sys.stderr)
     
@@ -217,7 +218,8 @@ Unified client CLI for interacting with PraisonAI endpoints.
         """Print success message."""
         try:
             from rich import print as rprint
-            rprint(f"[green]✓ {message}[/green]")
+            from rich.markup import escape
+            rprint(f"[green]✓ {escape(str(message))}[/green]")
         except ImportError:
             print(f"✓ {message}")
     
